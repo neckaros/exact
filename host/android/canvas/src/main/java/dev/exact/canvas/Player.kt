@@ -121,6 +121,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
     }
     private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val ringStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val src = RectF()
     private val dstRect = RectF()
     private val matrix = Matrix()
@@ -477,8 +478,8 @@ internal class Player(private val fonts: Map<Int, Font>) {
      * nominal size, which an unclipped parent lets its children paint beyond. */
     private fun scrollPort(b: IntBuffer, base: Int): android.graphics.Rect? {
         var port: RectF? = null
-        // A clip outside a filter bounds its output. Its input can contribute blur across that edge.
-        val first = maxOf(base, filters.lastOrNull { it.node != null }?.clipBase ?: 0)
+        // A clip outside a filter or clip node bounds its output; inner scroll ports use that node's space.
+        val first = maxOf(base, filters.lastOrNull { it.node != null }?.clipBase ?: 0, clipNodes.topClipBase())
         for (depth in first until matrixDepth) {
             val saved = savedMatrices[depth]
             if (saved.clipAt >= 0) readRRect(b, saved.clipAt)
@@ -966,15 +967,27 @@ internal class Player(private val fonts: Map<Int, Font>) {
         return square
     }
 
-    /** A border ring: square, as up to four rects; rounded, as a double round rect (both analytic in HWUI). */
+    private fun uniformInner(): Boolean {
+        for (k in 2 until 8 step 2) if (innerRadii[k] != innerRadii[0] || innerRadii[k + 1] != innerRadii[1]) return false
+        return true
+    }
+
+    private val rrectAtlas = RRectAtlas()
+    private val clipNodes = ClipNodes()
+    private val identityMatrix = Matrix()
+
+    /** A border ring: square, as up to four rects; uniform rounded, as a stroked round rect (analytic in HWUI); else double round rect. */
     private fun ring(canvas: Canvas, b: IntBuffer, i: Int) {
-        fill.color = b.get(i + 1)
+        val color = b.get(i + 1)
+        fill.color = color
         val outerSquare = readRRect(b, i + 2)
         var innerSquare = true
         inner.set(f(b, i + 14), f(b, i + 15), f(b, i + 14) + f(b, i + 16), f(b, i + 15) + f(b, i + 17))
         for (k in 0 until 8) { innerRadii[k] = f(b, i + 18 + k); if (innerRadii[k] != 0f) innerSquare = false }
         if (inner.width() <= 0f || inner.height() <= 0f) {
-            if (outerSquare) canvas.drawRect(rect, fill) else {
+            if (outerSquare) canvas.drawRect(rect, fill)
+            else if (uniform()) canvas.drawRoundRect(rect, radii[0], radii[1], fill)
+            else {
                 path.rewind(); path.addRoundRect(rect, radii, Path.Direction.CW); canvas.drawPath(path, fill)
             }
         } else if (outerSquare && innerSquare) {
@@ -982,6 +995,32 @@ internal class Player(private val fonts: Map<Int, Font>) {
             strip.set(rect.left, inner.bottom, rect.right, rect.bottom); if (strip.height() > 0f) canvas.drawRect(strip, fill)
             strip.set(rect.left, inner.top, inner.left, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
             strip.set(inner.right, inner.top, rect.right, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
+        } else if (uniform() && uniformInner()) {
+            val bw = inner.left - rect.left
+            val rx = radii[0]
+            val ry = radii[1]
+            val irx = innerRadii[0]
+            val iry = innerRadii[1]
+            // On OpenGL HWUI (e.g. PowerVR), drawDoubleRoundRect falls back to CPU SW path masks.
+            // A uniform-width circular border with outer radius >= stroke width is geometrically
+            // identical to stroking the midline round rect, which Skia renders analytically on the GPU.
+            if (bw > 0f &&
+                Math.abs(rx - ry) < 1e-3f &&
+                Math.abs((rect.right - inner.right) - bw) < 1e-3f &&
+                Math.abs((inner.top - rect.top) - bw) < 1e-3f &&
+                Math.abs((rect.bottom - inner.bottom) - bw) < 1e-3f &&
+                rx >= bw &&
+                Math.abs(irx - (rx - bw)) < 1e-3f &&
+                Math.abs(iry - (ry - bw)) < 1e-3f
+            ) {
+                val half = bw * 0.5f
+                strip.set(rect.left + half, rect.top + half, rect.right - half, rect.bottom - half)
+                ringStroke.color = color
+                ringStroke.strokeWidth = bw
+                canvas.drawRoundRect(strip, rx - half, ry - half, ringStroke)
+            } else {
+                canvas.drawDoubleRoundRect(rect, rx, ry, inner, irx, iry, fill)
+            }
         } else {
             canvas.drawDoubleRoundRect(rect, radii, inner, innerRadii, fill)
         }
@@ -1036,16 +1075,50 @@ internal class Player(private val fonts: Map<Int, Font>) {
             }
             c = filterClose(c)
         }
+        val clipNodeBase = clipNodes.depth()
+        fun popClip() {
+            val top = clipNodes.pop(identityMatrix)
+            top.parentPlacements?.let { parent ->
+                children?.let { origins?.record(top.node, it) }
+                children = parent
+            }
+            c = top.outer; shiftX = top.outerShiftX; shiftY = top.outerShiftY
+            restoreMatrix()
+            c.setMatrix(current)
+        }
+        var atlasIdentity = false
+        var matrixDirty = false
+        var valuesValid = false
+        fun materializeMatrix() {
+            if (matrixDirty) {
+                if (values[0] == 1f && values[4] == 1f && values[1] == 0f && values[3] == 0f) {
+                    matrix.setTranslate(values[2] - shiftX, values[5] - shiftY)
+                } else {
+                    matrix.setValues(values)
+                    if (shiftX != 0f || shiftY != 0f) matrix.postTranslate(-shiftX, -shiftY)
+                }
+                current.set(matrix)
+                matrixDirty = false
+                atlasIdentity = false
+                c.setMatrix(current)
+            } else if (atlasIdentity) {
+                atlasIdentity = false
+                c.setMatrix(current)
+            }
+        }
         var i = from
         while (i < n) {
-            when (b.get(i)) {
+            val op = b.get(i)
+            if (op != 1 && op != 2) {
+                if (atlasIdentity || matrixDirty) materializeMatrix()
+                valuesValid = false
+            }
+            when (op) {
                 1 -> {
                     values[0] = f(b, i + 1); values[3] = f(b, i + 2); values[1] = f(b, i + 3); values[4] = f(b, i + 4)
                     values[2] = f(b, i + 5); values[5] = f(b, i + 6); values[6] = 0f; values[7] = 0f; values[8] = 1f
-                    matrix.setValues(values)
-                    if (shiftX != 0f || shiftY != 0f) matrix.postTranslate(-shiftX, -shiftY)
-                    current.set(matrix)
-                    c.setMatrix(matrix)
+                    valuesValid = true
+                    matrixDirty = true
                     i += 7
                 }
                 48 -> {
@@ -1102,10 +1175,24 @@ internal class Player(private val fonts: Map<Int, Font>) {
                     i += 16 + (b.get(i + 15) + 3) / 4
                 }
                 2 -> {
-                    fill.color = b.get(i + 1)
+                    val color = b.get(i + 1)
+                    val square = readRRect(b, i + 2)
+                    if (!square && shader == null && tint == 1f && memo == null && uniform() && radii[0] > 0f && radii[1] > 0f) {
+                        val consumed = rrectAtlas.tryDrawOp(
+                            c, b, i, n, color, rect, radii, current, values,
+                            shiftX, shiftY, identityMatrix, atlasIdentity, valuesValid,
+                        )
+                        if (consumed > 0) {
+                            atlasIdentity = true
+                            i += consumed
+                            continue
+                        }
+                    }
+                    if (atlasIdentity || matrixDirty) materializeMatrix()
+                    fill.color = color
                     if (tint < 1f) fill.alpha = Math.round(fill.alpha * tint)
                     fill.shader = shader
-                    if (readRRect(b, i + 2)) c.drawRect(rect, fill)
+                    if (square) c.drawRect(rect, fill)
                     else if (uniform()) c.drawRoundRect(rect, radii[0], radii[1], fill)
                     else { path.rewind(); path.addRoundRect(rect, radii, Path.Direction.CW); c.drawPath(path, fill) }
                     fill.shader = null; shader = null
@@ -1124,8 +1211,25 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 }
                 4 -> {
                     saveMatrix(clipAt = i + 1)
-                    c.save()
-                    if (readRRect(b, i + 1)) c.clipRect(rect) else {
+                    val square = readRRect(b, i + 1)
+                    if (square) {
+                        c.save()
+                        c.clipRect(rect)
+                    } else if (openGroups.isEmpty() && filters.isEmpty() && !inGroup &&
+                        uniform() && Math.abs(radii[0] - radii[1]) < 1e-3f && radii[0] > 0f &&
+                        clipNodes.tryPush(c, current, rect, radii[0], shiftX, shiftY, matrixDepth, children)
+                    ) {
+                        val clipNode = clipNodes.activeNode!!
+                        if (children != null) {
+                            placed(clipNode, 0f, 0f)
+                            children = ArrayList()
+                        }
+                        c = clipNodes.activeCanvas!!
+                        shiftX = clipNodes.activeShiftX; shiftY = clipNodes.activeShiftY
+                        valuesValid = false; atlasIdentity = false; matrixDirty = false
+                        current.set(clipNodes.activeMatrix()); c.setMatrix(current)
+                    } else {
+                        c.save()
                         path.rewind(); path.addRoundRect(rect, radii, Path.Direction.CW); c.clipPath(path)
                     }
                     i += 13
@@ -1165,7 +1269,12 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 49 -> { imageRendering = b.get(i + 1); i += 2 }
                 6 -> {
                     if (i == tintEnd) { tint = 1f; tintEnd = -1 }
-                    c.restore(); restoreMatrix(); i += 1
+                    if (clipNodes.isTop(matrixDepth)) {
+                        popClip()
+                    } else {
+                        c.restore(); restoreMatrix()
+                    }
+                    i += 1
                 }
                 7 -> {
                     // saveLayer bounds use the current Canvas space, including earlier restores.
@@ -1401,8 +1510,8 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 }
             }
         }
-        // A backdrop's replay of what is under it can stop inside a filter.
-        while (filters.size > filterBase) closeFilter()
+        if (atlasIdentity || matrixDirty) materializeMatrix()
+        // A backdrop's replay of what is under it can stop inside open groups, filters, or clips.
         while (openGroups.size > groupBase) {
             val og = openGroups.removeAt(openGroups.lastIndex)
             if (!og.reused) {
@@ -1414,6 +1523,8 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 layerFallback = og.fallback
             }
         }
+        while (filters.size > filterBase) closeFilter()
+        while (clipNodes.depth() > clipNodeBase) popClip()
         origins?.record(into, placements ?: emptyList())
         } finally {
             while (filters.size > filterBase) {
@@ -1429,6 +1540,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
                     shiftX = og.shiftX; shiftY = og.shiftY
                 }
             }
+            clipNodes.abortTo(clipNodeBase)
             canvas.restoreToCount(base)
             matrixDepth = matrixBase
             layerFallback = prevFallback
