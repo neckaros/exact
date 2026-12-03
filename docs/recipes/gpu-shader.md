@@ -45,6 +45,12 @@ To add a parameter, declare a member such as `speed: f32` in `Uniforms`, then su
 rate, and Reduce Motion holds it still. For texture channels or multiple passes, use the
 [Rust GPU surface](gpu-module.md).
 
+A shader runs its fragment once for each device pixel of the canvas. Where a full-screen
+picture is soft, such as fog or a gradient, write `renderScale=0.5` beside `src`: the shader
+draws a quarter of the pixels and the host stretches the picture to the canvas, whose layout
+does not change. The value is above 0 and at most 1, the default. `u.resolution` and
+`devicePixelRatio` are then the smaller picture's, so `pixel.xy / u.resolution` still works.
+
 A shader's canvas is opaque: the alpha it returns is ignored. For a soft or irregular edge
 over the page, write `alphaMode="premultiplied"` beside `src` (WebGPU's
 [canvas alpha mode](https://www.w3.org/TR/webgpu/#enumdef-gpucanvasalphamode)) and return

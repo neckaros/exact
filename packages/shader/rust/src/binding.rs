@@ -1,13 +1,27 @@
 use exact_gpu::{color, SurfaceError, Value};
 use exact_shader_uniforms::{self as uniforms, AlphaMode, Builtins, Layout, Value as UniformValue};
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Binding {
     pub src: String,
     pub max_fps: u32,
     pub play: Option<bool>,
     pub alpha_mode: AlphaMode,
+    pub render_scale: f32,
     pub values: Vec<(String, Value)>,
+}
+
+impl Default for Binding {
+    fn default() -> Self {
+        Self {
+            src: String::new(),
+            max_fps: 0,
+            play: None,
+            alpha_mode: AlphaMode::default(),
+            render_scale: 1.0,
+            values: Vec::new(),
+        }
+    }
 }
 
 impl Binding {
@@ -32,8 +46,9 @@ impl Binding {
         };
         let play = uniforms::animation_play_state(read(2)).map_err(SurfaceError)?;
         let alpha_mode = uniforms::alpha_mode(read(3)).map_err(SurfaceError)?;
+        let render_scale = uniforms::render_scale(read(4)).map_err(SurfaceError)?;
         let mut values = Vec::new();
-        if let Some(rest) = inputs.get(4) {
+        if let Some(rest) = inputs.get(5) {
             let Value::List(pairs) = rest else {
                 return Err(SurfaceError("expected named uniform arguments".into()));
             };
@@ -59,6 +74,7 @@ impl Binding {
             max_fps,
             play,
             alpha_mode,
+            render_scale,
             values,
         })
     }

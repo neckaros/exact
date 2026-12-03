@@ -1,7 +1,7 @@
 use exact_gpu::{fixture, Frame, Module, Registry};
 
 static REGISTRY: Registry = Registry {
-    surfaces: &[("shader", 4, exact_shader::surface)],
+    surfaces: &[("shader", 5, exact_shader::surface)],
     shaders: &[],
 };
 
@@ -212,4 +212,29 @@ fn source_binding_and_picture_transitions_publish_only_the_current_picture() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn render_scale_reaches_the_module_and_a_refused_value_keeps_the_last() {
+    let mut module = Module::new(&REGISTRY);
+    let id = module.create_headless("shader").unwrap();
+    assert!(module.bind_json(id, r#"{"src":"assets/a.wgsl"}"#, Some(0.)));
+    assert_eq!(module.render_scale(id), 1.0);
+    assert!(module.bind_json(
+        id,
+        r#"{"src":"assets/a.wgsl","renderScale":0.5}"#,
+        Some(0.)
+    ));
+    assert_eq!(module.render_scale(id), 0.5);
+    for refused in ["0", "1.5", "-0.5", "\"half\""] {
+        let bind = format!(r#"{{"src":"assets/a.wgsl","renderScale":{refused}}}"#);
+        assert!(!module.bind_json(id, &bind, Some(0.)), "{refused}");
+        assert_eq!(
+            module.take_error(),
+            "renderScale: expected a number above 0 and at most 1"
+        );
+        assert_eq!(module.render_scale(id), 0.5, "{refused}");
+    }
+    assert!(module.bind_json(id, r#"{"src":"assets/a.wgsl"}"#, Some(0.)));
+    assert_eq!(module.render_scale(id), 1.0);
 }

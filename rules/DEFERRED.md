@@ -901,6 +901,13 @@ alpha. Consumer: the reporter's avatar, a soft glowing blob over a ground
 that changes. Take: none offered; waived by Charlie, 2026-11-22, after it
 landed.
 
+**Requested (2026-12-04; LLP 1181 D8), awaiting Charlie's waiver:** a shader
+canvas may write `renderScale`, a number above 0 and at most 1, so its picture
+is drawn at that fraction of the canvas's device pixels and stretched to the
+canvas, as a world's is (`Surface::render_scale`). Consumer: a full-screen fog
+behind an app's controls on a phone, whose fragment runs for every device
+pixel today. Take: none offered.
+
 **Expanded for AR5 (panel, 2026-11-25), 4–0 (Charlie, 2026-11-24,
 "ask panel about questions then follow recs of panel"; expo/exact#1764;
 LLP 1009 D2a, LLP 1121 D12):** a colour token named in a GPU surface

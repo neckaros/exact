@@ -554,7 +554,7 @@ fn colours_pack_as_encoded_unpremultiplied_numbers() {
 
 #[test]
 fn surface_arguments_accept_only_their_values() {
-    use exact_shader_uniforms::{alpha_mode, check_argument, AlphaMode};
+    use exact_shader_uniforms::{alpha_mode, check_argument, render_scale, AlphaMode};
     assert_eq!(alpha_mode(Value::Null), Ok(AlphaMode::Opaque));
     assert_eq!(alpha_mode(Value::String("opaque")), Ok(AlphaMode::Opaque));
     assert_eq!(
@@ -569,6 +569,23 @@ fn surface_arguments_accept_only_their_values() {
         assert_eq!(
             check_argument("alphaMode", value),
             Err("alphaMode: expected opaque or premultiplied".into())
+        );
+    }
+    assert_eq!(render_scale(Value::Null), Ok(1.0));
+    assert_eq!(render_scale(Value::Number(0.5)), Ok(0.5));
+    assert_eq!(render_scale(Value::Number(1.)), Ok(1.0));
+    for value in [
+        Value::Number(0.),
+        Value::Number(-0.5),
+        Value::Number(1.5),
+        Value::Number(f64::NAN),
+        Value::Number(1e-60),
+        Value::String("0.5"),
+        Value::Bool(true),
+    ] {
+        assert_eq!(
+            check_argument("renderScale", value),
+            Err("renderScale: expected a number above 0 and at most 1".into())
         );
     }
     assert!(check_argument("maxFps", Value::Number(30.)).is_ok());

@@ -139,6 +139,7 @@ impl Surface for Shader {
                 Value::Number(0.0),
                 Value::Unit,
                 Value::str("opaque"),
+                Value::Number(1.0),
             ])
             .collect()
     }
@@ -173,6 +174,10 @@ impl Surface for Shader {
 
     fn max_fps(&self) -> u32 {
         self.arguments.max_fps
+    }
+
+    fn render_scale(&self) -> f32 {
+        self.arguments.render_scale
     }
 
     fn reduced_motion(&mut self, reduce: bool) {
@@ -413,7 +418,7 @@ mod tests {
         };
         for (surface, red) in canvases.iter_mut().zip([0.25_f64, 0.75]) {
             let args = exact_gpu::json::parse_values(&format!(
-                "[\"assets/test.wgsl\",0,null,null,[[\"red\",{red}]]]"
+                "[\"assets/test.wgsl\",0,null,null,null,[[\"red\",{red}]]]"
             ))
             .unwrap();
             surface.bind(&args, None).unwrap();
