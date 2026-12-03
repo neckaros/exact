@@ -148,6 +148,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
         val matrix = Matrix()
         var clipAt = -1
         var hasClipBounds = false
+        var hasCanvasClip = false
         val clipBounds = RectF()
     }
     private val savedMatrices = ArrayList<SavedMatrix>()
@@ -157,7 +158,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
         val saved = savedMatrices[matrixDepth++]
         saved.matrix.set(current)
         saved.clipAt = clipAt
-        saved.hasClipBounds = false
+        saved.hasClipBounds = false; saved.hasCanvasClip = false
         return saved
     }
     private fun restoreMatrix() { current.set(savedMatrices[--matrixDepth].matrix) }
@@ -972,6 +973,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
         return true
     }
 
+    internal var allowAtlas = true
     private val rrectAtlas = RRectAtlas()
     private val clipNodes = ClipNodes()
     private val identityMatrix = Matrix()
@@ -996,31 +998,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
             strip.set(rect.left, inner.top, inner.left, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
             strip.set(inner.right, inner.top, rect.right, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
         } else if (uniform() && uniformInner()) {
-            val bw = inner.left - rect.left
-            val rx = radii[0]
-            val ry = radii[1]
-            val irx = innerRadii[0]
-            val iry = innerRadii[1]
-            // On OpenGL HWUI (e.g. PowerVR), drawDoubleRoundRect falls back to CPU SW path masks.
-            // A uniform-width circular border with outer radius >= stroke width is geometrically
-            // identical to stroking the midline round rect, which Skia renders analytically on the GPU.
-            if (bw > 0f &&
-                Math.abs(rx - ry) < 1e-3f &&
-                Math.abs((rect.right - inner.right) - bw) < 1e-3f &&
-                Math.abs((inner.top - rect.top) - bw) < 1e-3f &&
-                Math.abs((rect.bottom - inner.bottom) - bw) < 1e-3f &&
-                rx >= bw &&
-                Math.abs(irx - (rx - bw)) < 1e-3f &&
-                Math.abs(iry - (ry - bw)) < 1e-3f
-            ) {
-                val half = bw * 0.5f
-                strip.set(rect.left + half, rect.top + half, rect.right - half, rect.bottom - half)
-                ringStroke.color = color
-                ringStroke.strokeWidth = bw
-                canvas.drawRoundRect(strip, rx - half, ry - half, ringStroke)
-            } else {
-                canvas.drawDoubleRoundRect(rect, rx, ry, inner, irx, iry, fill)
-            }
+            drawUniformRing(canvas, rect, radii[0], radii[1], inner, innerRadii[0], innerRadii[1], color, strip, ringStroke, fill)
         } else {
             canvas.drawDoubleRoundRect(rect, radii, inner, innerRadii, fill)
         }
@@ -1038,8 +1016,10 @@ internal class Player(private val fonts: Map<Int, Font>) {
         imageRendering = 0
         val base = canvas.save()
         val matrixBase = matrixDepth
+        val savedShiftX = shiftX; val savedShiftY = shiftY
         val filterBase = filters.size
         val groupBase = openGroups.size
+        var canvasClipDepth = 0; val unwind = ArrayList<Int>(4)
         // Each recording starts locally; stream matrices supply the device coordinates.
         current.reset(); canvas.setMatrix(current)
         var c: Canvas = canvas
@@ -1140,9 +1120,9 @@ internal class Player(private val fonts: Map<Int, Font>) {
                         children = null
                         inRootPlacements = false
                     }
-                    c = inner; i += 2 + b.get(i + 1)
+                    unwind.add(2); c = inner; i += 2 + b.get(i + 1)
                 }
-                54 -> { closeFilter(); i += 1 }
+                54 -> { closeFilter(); if (unwind.isNotEmpty() && unwind.last() == 2) unwind.removeAt(unwind.lastIndex); i += 1 }
                 40 -> { shadow(c, b, i); i += 27 }
                 28 -> {
                     native(b.get(i + 1))?.let { node ->
@@ -1177,10 +1157,11 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 2 -> {
                     val color = b.get(i + 1)
                     val square = readRRect(b, i + 2)
-                    if (!square && shader == null && tint == 1f && memo == null && uniform() && radii[0] > 0f && radii[1] > 0f) {
+                    if (allowAtlas && !inGroup && !square && shader == null && tint == 1f && memo == null && uniform() && radii[0] > 0f && radii[1] > 0f) {
                         val consumed = rrectAtlas.tryDrawOp(
                             c, b, i, n, color, rect, radii, current, values,
                             shiftX, shiftY, identityMatrix, atlasIdentity, valuesValid,
+                            allowFuse = canvasClipDepth == 0,
                         )
                         if (consumed > 0) {
                             atlasIdentity = true
@@ -1210,9 +1191,10 @@ internal class Player(private val fonts: Map<Int, Font>) {
                     fill.shader = null; shader = null
                 }
                 4 -> {
-                    saveMatrix(clipAt = i + 1)
+                    val saved = saveMatrix(clipAt = i + 1)
                     val square = readRRect(b, i + 1)
                     if (square) {
+                        saved.hasCanvasClip = true; canvasClipDepth++
                         c.save()
                         c.clipRect(rect)
                     } else if (openGroups.isEmpty() && filters.isEmpty() && !inGroup &&
@@ -1224,18 +1206,20 @@ internal class Player(private val fonts: Map<Int, Font>) {
                             placed(clipNode, 0f, 0f)
                             children = ArrayList()
                         }
+                        unwind.add(3)
                         c = clipNodes.activeCanvas!!
                         shiftX = clipNodes.activeShiftX; shiftY = clipNodes.activeShiftY
                         valuesValid = false; atlasIdentity = false; matrixDirty = false
                         current.set(clipNodes.activeMatrix()); c.setMatrix(current)
                     } else {
+                        saved.hasCanvasClip = true; canvasClipDepth++
                         c.save()
                         path.rewind(); path.addRoundRect(rect, radii, Path.Direction.CW); c.clipPath(path)
                     }
                     i += 13
                 }
                 5 -> {
-                    val saved = saveMatrix()
+                    val saved = saveMatrix(); saved.hasCanvasClip = true; canvasClipDepth++
                     c.save()
                     i = readPath(b, i + 2, b.get(i + 1) == 1)
                     path.computeBounds(saved.clipBounds, true)
@@ -1243,7 +1227,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
                     c.clipPath(path)
                 }
                 45 -> {
-                    val saved = saveMatrix()
+                    val saved = saveMatrix(); saved.hasCanvasClip = true; canvasClipDepth++
                     c.save()
                     val end = i + 2 + b.get(i + 1)
                     val count = b.get(i + 2)
@@ -1270,8 +1254,9 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 6 -> {
                     if (i == tintEnd) { tint = 1f; tintEnd = -1 }
                     if (clipNodes.isTop(matrixDepth)) {
-                        popClip()
+                        popClip(); if (unwind.isNotEmpty() && unwind.last() == 3) unwind.removeAt(unwind.lastIndex)
                     } else {
+                        if (matrixDepth > matrixBase && savedMatrices[matrixDepth - 1].hasCanvasClip) canvasClipDepth--
                         c.restore(); restoreMatrix()
                     }
                     i += 1
@@ -1476,12 +1461,14 @@ internal class Player(private val fonts: Map<Int, Font>) {
                         inRootPlacements = false
                         current.reset(); c.setMatrix(current)
                         openGroups.add(OpenGroup(id, g, outerCanvas, parentChildren, clipBase, false, outerShiftX, outerShiftY, outerFallback))
+                        unwind.add(1)
                     }
                 }
                 21 -> {
                     if (openGroups.size > groupBase) {
                         val og = openGroups.removeAt(openGroups.lastIndex)
                         if (!og.reused) {
+                            if (unwind.isNotEmpty() && unwind.last() == 1) unwind.removeAt(unwind.lastIndex)
                             og.node.endRecording()
                             origins?.record(og.node, children ?: emptyList())
                             children = og.parentChildren
@@ -1511,22 +1498,38 @@ internal class Player(private val fonts: Map<Int, Font>) {
             }
         }
         if (atlasIdentity || matrixDirty) materializeMatrix()
-        // A backdrop's replay of what is under it can stop inside open groups, filters, or clips.
-        while (openGroups.size > groupBase) {
-            val og = openGroups.removeAt(openGroups.lastIndex)
-            if (!og.reused) {
-                og.node.endRecording()
-                children = og.parentChildren
-                c = og.outer
-                restoreMatrix()
-                shiftX = og.shiftX; shiftY = og.shiftY
-                layerFallback = og.fallback
+        // Unwind any open groups, filters, and ClipNodes in exact reverse nesting order.
+        while (unwind.isNotEmpty()) {
+            when (unwind.removeAt(unwind.lastIndex)) {
+                1 -> if (openGroups.size > groupBase) {
+                    val og = openGroups.removeAt(openGroups.lastIndex)
+                    og.node.endRecording(); children = og.parentChildren; c = og.outer
+                    restoreMatrix(); shiftX = og.shiftX; shiftY = og.shiftY; layerFallback = og.fallback
+                }
+                2 -> if (filters.size > filterBase) closeFilter()
+                3 -> if (clipNodes.depth() > clipNodeBase) popClip()
             }
         }
-        while (filters.size > filterBase) closeFilter()
-        while (clipNodes.depth() > clipNodeBase) popClip()
         origins?.record(into, placements ?: emptyList())
         } finally {
+            while (unwind.isNotEmpty()) {
+                when (unwind.removeAt(unwind.lastIndex)) {
+                    1 -> if (openGroups.size > groupBase) {
+                        val og = openGroups.removeAt(openGroups.lastIndex)
+                        if (!og.reused) {
+                            og.node.endRecording()
+                            c = og.outer
+                            restoreMatrix()
+                            shiftX = og.shiftX; shiftY = og.shiftY
+                        }
+                    }
+                    2 -> if (filters.size > filterBase) {
+                        filters.last().parentPlacements = null
+                        c = filterClose(c)
+                    }
+                    3 -> if (clipNodes.depth() > clipNodeBase) clipNodes.abortTo(clipNodes.depth() - 1)
+                }
+            }
             while (filters.size > filterBase) {
                 filters.last().parentPlacements = null
                 c = filterClose(c)
@@ -1541,6 +1544,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 }
             }
             clipNodes.abortTo(clipNodeBase)
+            shiftX = savedShiftX; shiftY = savedShiftY
             canvas.restoreToCount(base)
             matrixDepth = matrixBase
             layerFallback = prevFallback

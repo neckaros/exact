@@ -203,24 +203,31 @@ class ClipNodesAndAtlasTest {
         assertEquals(Color.BLUE, bmp.getPixel(26, 28))
         assertEquals(Color.WHITE, bmp.getPixel(12, 28))
 
-        // Oversized (>96px) and rotated fall back.
+        // Tiny (<8px), oversized (>96px), rotated, and thin-inner fall back.
+        assertEquals(0, atlas.tryDrawOp(canvas, single, 0, single.capacity(), Color.RED, RectF(0f, 0f, 4f, 4f), radii, current, values, 0f, 0f, identity, false, true))
         assertEquals(0, atlas.tryDrawOp(canvas, single, 0, single.capacity(), Color.RED, RectF(0f, 0f, 120f, 120f), radii, current, values, 0f, 0f, identity, false, true))
         val rotValues = floatArrayOf(0.866f, -0.5f, 0f, 0.5f, 0.866f, 0f, 0f, 0f, 1f)
         assertEquals(0, atlas.tryDrawOp(canvas, single, 0, single.capacity(), Color.RED, rect, radii, current, rotValues, 0f, 0f, identity, false, true))
+        assertFalse(atlas.draw(canvas, 0f, 0f, 16f, 16f, 4f, 4f, Color.WHITE, true, 4f, 4f, 0.05f, 8f, 0f, 0f, Color.BLUE))
+        // Under an in-canvas clip (allowFuse = false), only the outer op (14 words) is consumed.
+        assertEquals(
+            14,
+            atlas.tryDrawOp(canvas, pair, 0, pair.capacity(), Color.WHITE, rect, radii, current, values, 0f, 0f, identity, false, true, allowFuse = false),
+        )
 
-        // Overflow past 180 distinct entries allocates a fresh atlas bitmap and still paints the final color.
-        var lastColor = 0
-        for (k in 0 until 200) {
-            lastColor = Color.argb(255, (k * 3) % 256, (k * 7) % 256, (k * 13) % 256)
-            assertTrue(atlas.draw(canvas, 0f, 0f, 12f, 12f, 4f, 4f, lastColor, false, 0f, 0f, 0f, 0f, 0f, 0f, 0))
+        // Filling past MAX_ENTRIES falls back (returns false) instead of reallocating and thrashing.
+        var rejected = 0
+        for (k in 0 until RRectAtlas.MAX_ENTRIES + 20) {
+            val col = Color.argb(255, k and 0xff, (k shr 8) and 0xff, 128)
+            if (!atlas.draw(canvas, 0f, 0f, 12f, 12f, 4f, 4f, col, false, 0f, 0f, 0f, 0f, 0f, 0f, 0)) {
+                rejected++
+            }
         }
-        assertEquals(lastColor, bmp.getPixel(6, 6))
+        assertTrue("entries beyond atlas capacity must fall back cleanly", rejected >= 20)
     }
 
     @Test
     fun playerHardwareReplayRendersAtlasClipAndRingStroke() {
-        val player = Player(emptyMap()).apply { width = 120; height = 120 }
-        val page = RenderNode("page").apply { setPosition(0, 0, 120, 120) }
         val ops = matrixOp() +
             clipRRectOp(10f, 10f, 100f, 100f, 16f) +
             matrixOp(tx = 20f, ty = 20f) +
@@ -232,12 +239,64 @@ class ClipNodesAndAtlasTest {
             matrixOp(tx = 5f, ty = 5f) +
             rrectOp(Color.CYAN, 0f, 0f, 20f, 20f, 6f)
 
-        player.replay(page.beginRecording(120, 120), IntBuffer.wrap(ops), 0, ops.size)
+        fun renderWithAtlas(enable: Boolean): Bitmap {
+            val player = Player(emptyMap()).apply { width = 120; height = 120; allowAtlas = enable }
+            val page = RenderNode("page-$enable").apply { setPosition(0, 0, 120, 120) }
+            player.replay(page.beginRecording(120, 120), IntBuffer.wrap(ops), 0, ops.size)
+            page.endRecording()
+            return renderNode(page, 120, 120)
+        }
+
+        val bmpAtlas = renderWithAtlas(true)
+        val bmpDirect = renderWithAtlas(false)
+        assertEquals(Color.GREEN, bmpAtlas.getPixel(36, 36))
+        assertEquals(Color.WHITE, bmpAtlas.getPixel(22, 36))
+        assertEquals(Color.YELLOW, bmpAtlas.getPixel(61, 36))
+        assertEquals("ringStroke interior must stay transparent", Color.TRANSPARENT, bmpAtlas.getPixel(76, 36))
+        assertEquals(Color.CYAN, bmpAtlas.getPixel(15, 15))
+        // Atlas and direct draw agree on interior and exterior pixels.
+        assertEquals(bmpDirect.getPixel(36, 36), bmpAtlas.getPixel(36, 36))
+        assertEquals(bmpDirect.getPixel(22, 36), bmpAtlas.getPixel(22, 36))
+        assertEquals(bmpDirect.getPixel(15, 15), bmpAtlas.getPixel(15, 15))
+        assertEquals(bmpDirect.getPixel(0, 0), bmpAtlas.getPixel(0, 0))
+    }
+
+    @Test
+    fun earlyExitUnwindsGroupThenFilterInLifoOrderAndClearsClipNodeRefs() {
+        val groupNode = RenderNode("group")
+        val player = Player(emptyMap()).apply {
+            width = 100; height = 100
+            group = { groupNode }
+        }
+        // Open group (op 20), then filter (op 53: blur 4px), then stop early without closing either.
+        val earlyOps = matrixOp() +
+            intArrayOf(20, 1) +
+            intArrayOf(53, 8, f(10f), f(10f), f(40f), f(40f), 1, 0, f(4f), f(4f)) +
+            rectOp(Color.RED, 10f, 10f, 30f, 30f)
+        val page = RenderNode("early").apply { setPosition(0, 0, 100, 100) }
+        player.replay(page.beginRecording(100, 100), IntBuffer.wrap(earlyOps), 0, earlyOps.size)
         page.endRecording()
-        val bmp = renderNode(page, 120, 120)
-        assertEquals(Color.GREEN, bmp.getPixel(36, 36))
-        assertEquals(Color.WHITE, bmp.getPixel(22, 36))
-        assertEquals(Color.YELLOW, bmp.getPixel(61, 36))
-        assertEquals(Color.CYAN, bmp.getPixel(15, 15))
+        // Both group and filter RenderNodes must be cleanly closed so a second replay succeeds.
+        val page2 = RenderNode("after").apply { setPosition(0, 0, 100, 100) }
+        val normalOps = matrixOp() + rectOp(Color.BLUE, 0f, 0f, 40f, 40f)
+        player.replay(page2.beginRecording(100, 100), IntBuffer.wrap(normalOps), 0, normalOps.size)
+        page2.endRecording()
+        assertEquals(Color.BLUE, renderNode(page2, 100, 100).getPixel(20, 20))
+
+        // ClipNodes clears activeCanvas and activeNode on pop() and abortTo().
+        val clipNodes = ClipNodes()
+        val root = RenderNode("root").apply { setPosition(0, 0, 100, 100) }
+        val outer = root.beginRecording(100, 100)
+        assertTrue(clipNodes.tryPush(outer, Matrix(), RectF(10f, 10f, 50f, 50f), 8f, 0f, 0f, 1, null))
+        assertNotNull(clipNodes.activeCanvas)
+        assertNotNull(clipNodes.activeNode)
+        clipNodes.pop(Matrix())
+        assertNull(clipNodes.activeCanvas)
+        assertNull(clipNodes.activeNode)
+        assertTrue(clipNodes.tryPush(outer, Matrix(), RectF(10f, 10f, 50f, 50f), 8f, 0f, 0f, 1, null))
+        clipNodes.abortTo(0)
+        assertNull(clipNodes.activeCanvas)
+        assertNull(clipNodes.activeNode)
+        root.endRecording()
     }
 }

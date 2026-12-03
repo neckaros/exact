@@ -126,8 +126,8 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private val main: Player = resolving(Player(fonts)).also { it.onGroupRecorded = { id -> recordedGroups.add(id) } }
     /** Records a layer again from its kept drawing ([Layers]), which can come while [main] replays a row: a Player's
      * scratch state is one replay's. */
-    private val relayer: Player = resolving(Player(fonts))
-    private val background = Player(fonts).also { it.origins = nativeOrigins; it.density = { deviceScale } }
+    private val relayer: Player = resolving(Player(fonts)).also { it.allowAtlas = false }
+    private val background = Player(fonts).also { it.origins = nativeOrigins; it.density = { deviceScale }; it.allowAtlas = false }
     private val shared = SharedElements(main, { images[it] }, layers::mapShared, layers::sharedOpacity) { id, rect ->
         rect.offset(groupOffsetX(id), groupOffsetY(id))
     }

@@ -9,15 +9,14 @@ import android.graphics.RectF
 import java.nio.IntBuffer
 
 /**
- * Shared sprite atlas for small uniform rounded rectangles (and opaque bordered
- * rounded rectangles emitted as outer + inner fills).
+ * Per-player sprite atlas for small uniform rounded rectangles (and opaque
+ * bordered rounded rectangles emitted as outer + inner fills).
  *
- * On OpenGL ES HWUI drivers (such as PowerVR GE8320 on Android 11), small
- * `drawRoundRect` calls at fractional translations fall back to per-frame CPU
- * software path-mask rasterization and break draw batching. Rasterizing each
- * distinct small shape once into a single `512x512` texture with 1px transparent
- * padding lets HWUI draw every instance with hardware bilinear filtering in one
- * batched texture pass.
+ * Each distinct small shape is rasterized once into a `512x512` bitmap with
+ * 1px transparent padding and drawn via `Canvas.drawBitmap` with bilinear
+ * filtering. When the atlas is full, draws fall back to direct `Canvas` ops
+ * rather than reallocating. Used only on the UI-thread main player so no
+ * background worker mutates the bitmap while RenderThread uploads it.
  */
 internal class RRectAtlas {
     private var bitmap: Bitmap? = null
@@ -65,6 +64,7 @@ internal class RRectAtlas {
         identity: Matrix,
         atlasActive: Boolean,
         valuesValid: Boolean,
+        allowFuse: Boolean = true,
     ): Int {
         val sx: Float; val ky: Float; val kx: Float; val sy: Float; val tx: Float; val ty: Float
         if (valuesValid) {
@@ -83,7 +83,7 @@ internal class RRectAtlas {
         val hDev = rect.height() * sy
         val wPx = Math.round(wDev)
         val hPx = Math.round(hDev)
-        if (wPx < 2 || hPx < 2 || wPx > MAX_TILE || hPx > MAX_TILE) return 0
+        if (wPx < MIN_TILE || hPx < MIN_TILE || wPx > MAX_TILE || hPx > MAX_TILE) return 0
         if (Math.abs(wDev - wPx) > 0.02f || Math.abs(hDev - hPx) > 0.02f) return 0
         val x0 = rect.left * sx + tx
         val y0 = rect.top * sy + ty
@@ -94,7 +94,7 @@ internal class RRectAtlas {
         var innerColor = 0
         var innerDx = 0f; var innerDy = 0f; var innerW = 0f; var innerH = 0f
         var innerRx = 0f; var innerRy = 0f
-        if (i + 28 <= n && b.get(i + 14) == 2) {
+        if (allowFuse && i + 28 <= n && b.get(i + 14) == 2) {
             val ix = Float.fromBits(b.get(i + 16)); val iy = Float.fromBits(b.get(i + 17))
             val iw = Float.fromBits(b.get(i + 18)); val ih = Float.fromBits(b.get(i + 19))
             if (iw > 0f && ih > 0f && ix >= rect.left && iy >= rect.top && ix + iw <= rect.right && iy + ih <= rect.bottom) {
@@ -150,7 +150,7 @@ internal class RRectAtlas {
     ): Boolean {
         val wPx = Math.round(wDev)
         val hPx = Math.round(hDev)
-        if (wPx < 2 || hPx < 2 || wPx > MAX_TILE || hPx > MAX_TILE) return false
+        if (wPx < MIN_TILE || hPx < MIN_TILE || wPx > MAX_TILE || hPx > MAX_TILE) return false
         if (Math.abs(wDev - wPx) > 0.02f || Math.abs(hDev - hPx) > 0.02f) return false
 
         val rxQ = Math.round(rxDev * 4f)
@@ -159,6 +159,7 @@ internal class RRectAtlas {
         val iDyQ = if (hasInner) Math.round(innerDy * 4f) else 0
         val iWQ = if (hasInner) Math.round(innerW * 4f) else 0
         val iHQ = if (hasInner) Math.round(innerH * 4f) else 0
+        if (hasInner && (iWQ <= 0 || iHQ <= 0)) return false
         val iRxQ = if (hasInner) Math.round(innerRx * 4f) else 0
         val iRyQ = if (hasInner) Math.round(innerRy * 4f) else 0
 
@@ -178,13 +179,11 @@ internal class RRectAtlas {
 
         var slot = findSlot(h1, h2, meta)
         if (slot < 0) {
-            var bmp = ensureBitmap() ?: return false
+            if (count >= MAX_ENTRIES) return false
+            ensureBitmap() ?: return false
             val tileW = wPx + 2 * PAD
             val tileH = hPx + 2 * PAD
-            if (count >= MAX_ENTRIES || !reserve(tileW, tileH)) {
-                bmp = freshBitmap() ?: return false
-                if (!reserve(tileW, tileH)) return false
-            }
+            if (!reserve(tileW, tileH)) return false
             val ax = cursorX - tileW
             val ay = cursorY
             val tc = canvas ?: return false
@@ -196,7 +195,7 @@ internal class RRectAtlas {
             )
             tilePaint.color = outerColor
             tc.drawRoundRect(tileOuter, rxQ * 0.25f, ryQ * 0.25f, tilePaint)
-            if (hasInner && iWQ > 0 && iHQ > 0) {
+            if (hasInner) {
                 tileInner.set(
                     ax + PAD + iDxQ * 0.25f,
                     ay + PAD + iDyQ * 0.25f,
@@ -279,9 +278,48 @@ internal class RRectAtlas {
     companion object {
         private const val ATLAS_SIZE = 512
         private const val PAD = 1
+        private const val MIN_TILE = 8
         private const val MAX_TILE = 96
-        private const val TABLE_CAP = 256
+        private const val TABLE_CAP = 512
         private const val TABLE_MASK = TABLE_CAP - 1
-        private const val MAX_ENTRIES = 180
+        internal const val MAX_ENTRIES = 256
+    }
+}
+
+/**
+ * Draw a uniform-radii border ring. When all four sides share one positive width
+ * and the outer circular radius is at least the stroke width, stroking the midline
+ * round rect is geometrically identical to `drawDoubleRoundRect`.
+ */
+internal fun drawUniformRing(
+    canvas: Canvas,
+    rect: RectF,
+    rx: Float,
+    ry: Float,
+    inner: RectF,
+    irx: Float,
+    iry: Float,
+    color: Int,
+    strip: RectF,
+    ringStroke: Paint,
+    fill: Paint,
+) {
+    val bw = inner.left - rect.left
+    if (bw > 0f &&
+        rx == ry &&
+        Math.abs((rect.right - inner.right) - bw) <= 1e-5f &&
+        Math.abs((inner.top - rect.top) - bw) <= 1e-5f &&
+        Math.abs((rect.bottom - inner.bottom) - bw) <= 1e-5f &&
+        rx >= bw &&
+        Math.abs(irx - (rx - bw)) <= 1e-5f &&
+        Math.abs(iry - (ry - bw)) <= 1e-5f
+    ) {
+        val half = bw * 0.5f
+        strip.set(rect.left + half, rect.top + half, rect.right - half, rect.bottom - half)
+        ringStroke.color = color
+        ringStroke.strokeWidth = bw
+        canvas.drawRoundRect(strip, rx - half, ry - half, ringStroke)
+    } else {
+        canvas.drawDoubleRoundRect(rect, rx, ry, inner, irx, iry, fill)
     }
 }
