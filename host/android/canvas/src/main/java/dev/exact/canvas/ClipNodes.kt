@@ -22,7 +22,7 @@ internal class ClipNodes {
         val outer: Canvas,
         val outerShiftX: Float,
         val outerShiftY: Float,
-        val parentPlacements: ArrayList<PaintedOrigins.Placement>?,
+        var parentPlacements: ArrayList<PaintedOrigins.Placement>?,
     )
 
     private val stack = ArrayList<Open>(4)
@@ -48,11 +48,16 @@ internal class ClipNodes {
 
     fun activeMatrix(): Matrix = nextMatrix
 
+    fun setParentPlacements(p: ArrayList<PaintedOrigins.Placement>?) {
+        stack[stack.size - 1].parentPlacements = p
+    }
+
     fun tryPush(
         outer: Canvas,
         current: Matrix,
         rect: RectF,
-        radius: Float,
+        rx: Float,
+        ry: Float,
         shiftX: Float,
         shiftY: Float,
         matrixDepth: Int,
@@ -66,7 +71,11 @@ internal class ClipNodes {
             return false
         }
         if (sx != sy) return false
+        val radX = rx.toDouble() * sx
+        val radY = ry.toDouble() * sy
+        if (radX <= 0.0 || Math.abs(radX - radY) > 0.01) return false
         if (Math.abs(shiftX) > MAX_CLIP_COORD || Math.abs(shiftY) > MAX_CLIP_COORD) return false
+        if (Math.abs(vals[2]) > MAX_CLIP_COORD || Math.abs(vals[5]) > MAX_CLIP_COORD) return false
         val fl = rect.left.toDouble() * sx + vals[2]
         val ft = rect.top.toDouble() * sy + vals[5]
         val fr = rect.right.toDouble() * sx + vals[2]
@@ -87,7 +96,7 @@ internal class ClipNodes {
         val w = wL.toInt(); val h = hL.toInt()
         val node = RenderNode("exact clip")
         node.setPosition(l, t, r, b)
-        outline.setRoundRect(0, 0, w, h, radius * sx)
+        outline.setRoundRect(0, 0, w, h, radX.toFloat())
         node.setOutline(outline)
         node.setClipToOutline(true)
         val inner = node.beginRecording(w, h)

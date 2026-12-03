@@ -22,7 +22,7 @@ internal class RRectAtlas {
     private var bitmap: Bitmap? = null
     private var canvas: Canvas? = null
     private val tilePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val drawPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val drawPaint = Paint()
 
     private var cursorX = 0
     private var cursorY = 0
@@ -87,6 +87,10 @@ internal class RRectAtlas {
         if (Math.abs(wDev - wPx) > 0.02f || Math.abs(hDev - hPx) > 0.02f) return 0
         val x0 = rect.left * sx + tx
         val y0 = rect.top * sy + ty
+        val xPx = Math.round(x0)
+        val yPx = Math.round(y0)
+        // Require integer device placement so the 1:1 atlas blit matches direct vector coverage.
+        if (Math.abs(x0 - xPx) > 0.02f || Math.abs(y0 - yPx) > 0.02f) return 0
         val rxDev = radii[0] * sx
         val ryDev = radii[1] * sy
 
@@ -152,16 +156,29 @@ internal class RRectAtlas {
         val hPx = Math.round(hDev)
         if (wPx < MIN_TILE || hPx < MIN_TILE || wPx > MAX_TILE || hPx > MAX_TILE) return false
         if (Math.abs(wDev - wPx) > 0.02f || Math.abs(hDev - hPx) > 0.02f) return false
+        val xPx = Math.round(x0)
+        val yPx = Math.round(y0)
+        if (Math.abs(x0 - xPx) > 0.02f || Math.abs(y0 - yPx) > 0.02f) return false
 
         val rxQ = Math.round(rxDev * 4f)
         val ryQ = Math.round(ryDev * 4f)
+        if (Math.abs(rxDev - rxQ * 0.25f) > 0.02f || Math.abs(ryDev - ryQ * 0.25f) > 0.02f) return false
         val iDxQ = if (hasInner) Math.round(innerDx * 4f) else 0
         val iDyQ = if (hasInner) Math.round(innerDy * 4f) else 0
         val iWQ = if (hasInner) Math.round(innerW * 4f) else 0
         val iHQ = if (hasInner) Math.round(innerH * 4f) else 0
-        if (hasInner && (iWQ <= 0 || iHQ <= 0)) return false
         val iRxQ = if (hasInner) Math.round(innerRx * 4f) else 0
         val iRyQ = if (hasInner) Math.round(innerRy * 4f) else 0
+        if (hasInner) {
+            if (iWQ <= 0 || iHQ <= 0 ||
+                Math.abs(innerDx - iDxQ * 0.25f) > 0.02f ||
+                Math.abs(innerDy - iDyQ * 0.25f) > 0.02f ||
+                Math.abs(innerW - iWQ * 0.25f) > 0.02f ||
+                Math.abs(innerH - iHQ * 0.25f) > 0.02f ||
+                Math.abs(innerRx - iRxQ * 0.25f) > 0.02f ||
+                Math.abs(innerRy - iRyQ * 0.25f) > 0.02f
+            ) return false
+        }
 
         var h1 = 0x100000001b3L
         var h2 = -0x61c8864680b583ebL
@@ -214,7 +231,7 @@ internal class RRectAtlas {
 
         val bmp = bitmap ?: return false
         src.set(srcL[slot].toInt(), srcT[slot].toInt(), srcR[slot].toInt(), srcB[slot].toInt())
-        dst.set(x0 - PAD, y0 - PAD, x0 + wPx + PAD, y0 + hPx + PAD)
+        dst.set((xPx - PAD).toFloat(), (yPx - PAD).toFloat(), (xPx + wPx + PAD).toFloat(), (yPx + hPx + PAD).toFloat())
         target.drawBitmap(bmp, src, dst, drawPaint)
         return true
     }
@@ -293,6 +310,8 @@ internal class RRectAtlas {
  */
 internal fun drawUniformRing(
     canvas: Canvas,
+    current: Matrix,
+    vals: FloatArray,
     rect: RectF,
     rx: Float,
     ry: Float,
@@ -304,15 +323,20 @@ internal fun drawUniformRing(
     ringStroke: Paint,
     fill: Paint,
 ) {
+    current.getValues(vals)
+    val scale = Math.max(
+        Math.hypot(vals[0].toDouble(), vals[3].toDouble()),
+        Math.hypot(vals[1].toDouble(), vals[4].toDouble()),
+    ).coerceAtLeast(1.0)
     val bw = inner.left - rect.left
     if (bw > 0f &&
-        rx == ry &&
-        Math.abs((rect.right - inner.right) - bw) <= 1e-5f &&
-        Math.abs((inner.top - rect.top) - bw) <= 1e-5f &&
-        Math.abs((rect.bottom - inner.bottom) - bw) <= 1e-5f &&
+        Math.abs(rx.toDouble() - ry.toDouble()) * scale <= 0.01 &&
+        Math.abs((rect.right - inner.right).toDouble() - bw.toDouble()) * scale <= 0.01 &&
+        Math.abs((inner.top - rect.top).toDouble() - bw.toDouble()) * scale <= 0.01 &&
+        Math.abs((rect.bottom - inner.bottom).toDouble() - bw.toDouble()) * scale <= 0.01 &&
         rx >= bw &&
-        Math.abs(irx - (rx - bw)) <= 1e-5f &&
-        Math.abs(iry - (ry - bw)) <= 1e-5f
+        Math.abs(irx.toDouble() - (rx - bw).toDouble()) * scale <= 0.01 &&
+        Math.abs(iry.toDouble() - (ry - bw).toDouble()) * scale <= 0.01
     ) {
         val half = bw * 0.5f
         strip.set(rect.left + half, rect.top + half, rect.right - half, rect.bottom - half)
@@ -322,4 +346,16 @@ internal fun drawUniformRing(
     } else {
         canvas.drawDoubleRoundRect(rect, rx, ry, inner, irx, iry, fill)
     }
+}
+
+/** A layer's one path as [Player] read it (at word [at] of the layer's ops), so a dash phase recorded again each frame
+ * neither reads nor measures it again. */
+internal class PathMemo {
+    val path = android.graphics.Path()
+    val measure = android.graphics.PathMeasure()
+    var at = -1
+    var end = 0
+    var moves = 0
+    var closes = false
+    var length = -1f
 }

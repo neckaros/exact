@@ -998,7 +998,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
             strip.set(rect.left, inner.top, inner.left, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
             strip.set(inner.right, inner.top, rect.right, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
         } else if (uniform() && uniformInner()) {
-            drawUniformRing(canvas, rect, radii[0], radii[1], inner, innerRadii[0], innerRadii[1], color, strip, ringStroke, fill)
+            drawUniformRing(canvas, current, values, rect, radii[0], radii[1], inner, innerRadii[0], innerRadii[1], color, strip, ringStroke, fill)
         } else {
             canvas.drawDoubleRoundRect(rect, radii, inner, innerRadii, fill)
         }
@@ -1043,6 +1043,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
             } else null
             list.add(PaintedOrigins.Placement(child, x, y, clip, kept, matrix))
         }
+        val clipNodeBase = clipNodes.depth()
         fun closeFilter() {
             val filter = filters.last()
             if (filter.node != null && origins != null) {
@@ -1050,17 +1051,16 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 children = filter.parentPlacements
                 var nestedFilter = false
                 for (k in filterBase until filters.size - 1) if (filters[k].node != null) { nestedFilter = true; break }
-                inRootPlacements = openGroups.size == groupBase && !nestedFilter
+                inRootPlacements = openGroups.size == groupBase && !nestedFilter && clipNodes.depth() == clipNodeBase
                 filter.parentPlacements = null
             }
             c = filterClose(c)
         }
-        val clipNodeBase = clipNodes.depth()
         fun popClip() {
             val top = clipNodes.pop(identityMatrix)
-            top.parentPlacements?.let { parent ->
-                children?.let { origins?.record(top.node, it) }
-                children = parent
+            if (origins != null) {
+                origins.record(top.node, children ?: emptyList())
+                children = top.parentPlacements; inRootPlacements = openGroups.isEmpty() && clipNodes.depth() == clipNodeBase
             }
             c = top.outer; shiftX = top.outerShiftX; shiftY = top.outerShiftY
             restoreMatrix()
@@ -1072,7 +1072,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
         fun materializeMatrix() {
             if (matrixDirty) {
                 if (values[0] == 1f && values[4] == 1f && values[1] == 0f && values[3] == 0f) {
-                    matrix.setTranslate(values[2] - shiftX, values[5] - shiftY)
+                    matrix.setTranslate((values[2].toDouble() - shiftX).toFloat(), (values[5].toDouble() - shiftY).toFloat())
                 } else {
                     matrix.setValues(values)
                     if (shiftX != 0f || shiftY != 0f) matrix.postTranslate(-shiftX, -shiftY)
@@ -1157,11 +1157,11 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 2 -> {
                     val color = b.get(i + 1)
                     val square = readRRect(b, i + 2)
-                    if (allowAtlas && !inGroup && !square && shader == null && tint == 1f && memo == null && uniform() && radii[0] > 0f && radii[1] > 0f) {
+                    if (allowAtlas && !inGroup && into == null && !square && shader == null && tint == 1f && memo == null && uniform() && radii[0] > 0f && radii[1] > 0f) {
                         val consumed = rrectAtlas.tryDrawOp(
                             c, b, i, n, color, rect, radii, current, values,
                             shiftX, shiftY, identityMatrix, atlasIdentity, valuesValid,
-                            allowFuse = canvasClipDepth == 0,
+                            allowFuse = canvasClipDepth == 0 && clipNodes.depth() == 0,
                         )
                         if (consumed > 0) {
                             atlasIdentity = true
@@ -1198,13 +1198,13 @@ internal class Player(private val fonts: Map<Int, Font>) {
                         c.save()
                         c.clipRect(rect)
                     } else if (openGroups.isEmpty() && filters.isEmpty() && !inGroup &&
-                        uniform() && Math.abs(radii[0] - radii[1]) < 1e-3f && radii[0] > 0f &&
-                        clipNodes.tryPush(c, current, rect, radii[0], shiftX, shiftY, matrixDepth, children)
+                        uniform() && radii[0] > 0f &&
+                        clipNodes.tryPush(c, current, rect, radii[0], radii[1], shiftX, shiftY, matrixDepth, children)
                     ) {
                         val clipNode = clipNodes.activeNode!!
-                        if (children != null) {
+                        if (origins != null) {
                             placed(clipNode, 0f, 0f)
-                            children = ArrayList()
+                            clipNodes.setParentPlacements(children); children = null; inRootPlacements = false
                         }
                         unwind.add(3)
                         c = clipNodes.activeCanvas!!
@@ -1551,20 +1551,6 @@ internal class Player(private val fonts: Map<Int, Font>) {
         }
     }
 
-    private companion object {
-        /** Whether an unknown op was logged: once a process. */
-        var saidUnknownOp = false
-    }
-}
-
-/** A layer's one path as [Player] read it (at word [at] of the layer's ops), so a dash phase recorded again each frame
- * neither reads nor measures it again. */
-internal class PathMemo {
-    val path = Path()
-    val measure = android.graphics.PathMeasure()
-    var at = -1
-    var end = 0
-    var moves = 0
-    var closes = false
-    var length = -1f
+    /** Whether an unknown op was logged: once a process. */
+    private companion object { var saidUnknownOp = false }
 }

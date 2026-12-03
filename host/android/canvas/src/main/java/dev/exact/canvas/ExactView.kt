@@ -78,7 +78,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private val images = HashMap<Int, Bitmap>()
     private val animated = HashMap<Int, android.graphics.drawable.AnimatedImageDrawable>()
     private val rowDrawings = RowDrawings {
-        resolving(Player(fonts)).also { it.width = width; it.height = height; it.window.set(main.window) }
+        resolving(Player(fonts)).also { it.width = width; it.height = height; it.window.set(main.window); it.allowAtlas = false }
     }
     private val rows = HashMap<Int, android.graphics.RenderNode>()
     private val retirement = RowRetirement()
