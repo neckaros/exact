@@ -374,6 +374,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: true,
                     rank: 1,
                     zoom: 1.,
+                    shown: None,
                 };
             }
             let zoom = if has_picture_zoom {
@@ -388,6 +389,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: false,
                     rank: RANK_UNPLACED,
                     zoom,
+                    shown: None,
                 };
             }
             let Some((i, b)) = boxes(&id) else {
@@ -398,6 +400,7 @@ impl<D: DataSource> Presenter<D> {
                             on_screen: false,
                             rank: RANK_UNPLACED,
                             zoom,
+                            shown: None,
                         },
                         |n| {
                             let f = n.frame;
@@ -412,6 +415,7 @@ impl<D: DataSource> Presenter<D> {
                                 on_screen,
                                 rank,
                                 zoom,
+                                shown: None,
                             }
                         },
                     );
@@ -421,6 +425,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: false,
                     rank: RANK_UNPLACED,
                     zoom,
+                    shown: None,
                 };
             };
             let (mut x, mut y, w, h) = b.rect;
@@ -449,11 +454,17 @@ impl<D: DataSource> Presenter<D> {
             } else {
                 on_screen
             };
+            // Under a zoomable scroller the box is not drawn at its own size:
+            // what shows of it is not measured there.
+            let shown = (zoom == 1.)
+                .then(|| crate::image::order::shown_part((x, y, w, h), clip, viewport))
+                .flatten();
             Placement {
                 visible,
                 on_screen,
                 rank,
                 zoom,
+                shown,
             }
         };
         let reports = (self.images).sync_placed(host.kernel(), &live, self.brush.scale, &placed);

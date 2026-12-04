@@ -513,12 +513,19 @@ impl DecodePlan {
         if (pixels.0, pixels.1) == (full.width, full.height) {
             return Ok(self);
         }
-        let cost = DecodeCost::checked(
-            u64::from(pixels.0) * 4,
-            pixels.1,
-            self.cost.scratch_bytes,
-            0,
-        )?;
+        // A turned part is copied out and turned alone (`windows::decode_in`):
+        // the turn holds the part, not the whole the plan charged for it.
+        #[cfg(windows)]
+        let scratch = if self.header.orientation != 1 {
+            let whole = u64::from(full.width) * u64::from(full.height) * 4;
+            let part = u64::from(pixels.0) * u64::from(pixels.1) * 4;
+            self.cost.scratch_bytes.saturating_sub(whole) + part
+        } else {
+            self.cost.scratch_bytes
+        };
+        #[cfg(not(windows))]
+        let scratch = self.cost.scratch_bytes;
+        let cost = DecodeCost::checked(u64::from(pixels.0) * 4, pixels.1, scratch, 0)?;
         Ok(Self {
             pixels: PixelSize {
                 width: pixels.0,

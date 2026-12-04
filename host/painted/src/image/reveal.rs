@@ -697,6 +697,8 @@ impl Images {
             rendering: Default::default(),
             resized: false,
             part: false,
+            shown: None,
+            region: false,
             retries: 0,
             retry_at: None,
             settled: false,

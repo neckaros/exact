@@ -29,6 +29,10 @@ pub(crate) struct Placement {
     /// The product of the zooms the zoomable scrollers above it last rested
     /// at: its box is decoded at the device scale times this.
     pub zoom: f32,
+    /// The part of its box that shows, inside its clips and the viewport,
+    /// as fractions of the box (x, y, width, height): `None` when all of it
+    /// shows or this was not measured ([`shown_part`]).
+    pub shown: Option<[f32; 4]>,
 }
 
 impl Placement {
@@ -46,8 +50,35 @@ impl Placement {
             on_screen,
             rank,
             zoom: 1.,
+            shown: None,
         }
     }
+}
+
+/// The part of a box at `rect` (in the viewport) that shows inside `clip`
+/// and the viewport, as fractions of the box: `None` when all of it shows,
+/// when none does, or for a box with no size. A picture larger than what
+/// shows of it is decoded as that part (`image::crop::shown`, #3221).
+pub(crate) fn shown_part(
+    rect: (f32, f32, f32, f32),
+    clip: Option<(f32, f32, f32, f32)>,
+    viewport: (f32, f32),
+) -> Option<[f32; 4]> {
+    let (x, y, w, h) = rect;
+    if !(w > 0. && h > 0.) || ![x, y, w, h].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (0f32, 0f32, viewport.0, viewport.1);
+    if let Some((cx, cy, cw, ch)) = clip {
+        (left, top) = (left.max(cx), top.max(cy));
+        (right, bottom) = (right.min(cx + cw), bottom.min(cy + ch));
+    }
+    let (l, t) = (x.max(left), y.max(top));
+    let (r, b) = ((x + w).min(right), (y + h).min(bottom));
+    if r <= l || b <= t || (l <= x && t <= y && r >= x + w && b >= y + h) {
+        return None;
+    }
+    Some([(l - x) / w, (t - y) / h, (r - l) / w, (b - t) / h])
 }
 
 /// Pack `(priority, rank)` into a `u64` whose integer order matches `(priority, rank)`.
