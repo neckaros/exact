@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// Only a picture the frame waits for takes one of the header queue's reveal places, so
-// a frame's pictures never run out of them.
+// Only a picture a frame waits for takes one of the header queue's reveal places. When
+// no read an earlier frame left running still holds one, there is a place for each.
 const _: () = assert!(REVEAL_MAX_PICTURES <= REVEAL_PENDING_JOBS);
 
 /// Discrete person inputs eligible to start or take over a D6 reveal wait.
@@ -54,7 +54,7 @@ pub(crate) struct RevealState {
     pub(crate) misses: Vec<(ViewId, String)>,
     /// A test's allowance in place of [`REVEAL_WAIT_LIMIT_MS`]. One that waits for a
     /// picture to land sets a limit only a hang reaches: whether a decode lands within
-    /// 4 ms depends on the machine's load.
+    /// 4 ms depends on the machine's load. One for which nothing lands sets the shortest.
     #[cfg(test)]
     pub(crate) wait_limit: Option<Duration>,
 }
@@ -351,8 +351,13 @@ impl Images {
                         owner
                     }
                     Err(Refusal::QueueFull) => {
-                        self.reveal
-                            .record_miss(pic.id, "header queue full", &mut journal);
+                        // Refused an ordinary place, a picture sized by its header
+                        // keeps that header unread.
+                        let why = match reveal_header {
+                            true => "header queue full",
+                            false => "depends on natural size",
+                        };
+                        self.reveal.record_miss(pic.id, why, &mut journal);
                         continue;
                     }
                     Err(_) => {
