@@ -68,11 +68,15 @@ fn svg_ask(view: &View, scale: f32) -> svg_picture::Ask {
     }
 }
 
-pub(super) fn plan(
-    header: png_decode::Header,
-    desired: (f32, f32),
-    available: u64,
-) -> Result<png_decode::DecodePlan, Refusal> {
+/// The longest side a whole decode has (`plan`): a picture drawn larger
+/// is shown from a decode of this size, unless only a part of it shows
+/// (`plan_shown`).
+pub(super) const WHOLE_SIDE: f32 = 2048.;
+
+/// The pixels a decode for `desired` asks for: the drawn size, up to the
+/// natural size and to `side` on the long side, rounded up to a bucket so a
+/// box that changes a little asks for no new decode.
+fn sized(header: png_decode::Header, desired: (f32, f32), side: f32) -> (u32, u32) {
     let natural = header.metadata.natural;
     let scale = if desired.0 > 0. || desired.1 > 0. {
         (desired.0 / natural.width as f32)
@@ -81,7 +85,7 @@ pub(super) fn plan(
     } else {
         1.
     }
-    .min(2048. / natural.width.max(natural.height) as f32);
+    .min(side / natural.width.max(natural.height) as f32);
     let longest = natural.width.max(natural.height);
     let wanted = (longest as f32 * scale).ceil().max(1.) as u32;
     let bucket = if header.snaps() {
@@ -90,10 +94,96 @@ pub(super) fn plan(
         wanted.div_ceil(128).saturating_mul(128)
     }
     .min(longest);
-    let mut pixels = (
+    (
         (u64::from(natural.width) * u64::from(bucket)).div_ceil(u64::from(longest)) as u32,
         (u64::from(natural.height) * u64::from(bucket)).div_ceil(u64::from(longest)) as u32,
-    );
+    )
+}
+
+/// A picture of which only a part shows (`View::shown`: a zoomed photo in a
+/// stage that clips it), decoded as that part (#3221): at the size the
+/// picture is drawn at, up to its natural size, past the whole decode's
+/// [`WHOLE_SIDE`], and cut to what shows and a margin each side for a pan
+/// (a quarter of what shows, an eighth, or none: the widest that fits
+/// `available`). The part's pixels are about what shows, whatever the
+/// picture's size; its scratch is the whole decode's, so a source whose
+/// decoder holds its whole frame (a progressive JPEG, a WebP) does not fit
+/// and is decoded whole. `None` when the whole decode is as sharp, or no
+/// part fits.
+pub(super) fn plan_shown(
+    header: png_decode::Header,
+    view: &View,
+    scale: f32,
+    available: u64,
+) -> Option<png_decode::DecodePlan> {
+    let shown = view.shown?;
+    if header.is_svg() {
+        return None;
+    }
+    let drawn = drawn_size(header, view.desired, view.object_fit, scale);
+    let full = sized(header, drawn, f32::INFINITY);
+    let whole = sized(header, drawn, WHOLE_SIDE);
+    if full.0.max(full.1) <= whole.0.max(whole.1) {
+        return None;
+    }
+    let whole = png_decode::DecodePlan::new(header, full).ok()?;
+    let natural = whole.natural();
+    let fit = |margin| {
+        let ask = super::crop::Shown {
+            desired: view.desired,
+            scale,
+            fit: view.object_fit,
+            shown,
+            margin,
+        };
+        super::crop::shown(natural, whole.pixels, ask)
+    };
+    [0.25, 0.125, 0.].into_iter().find_map(|margin| {
+        let (x, y, pixels) = fit(margin)?;
+        let part = whole.part(x, y, pixels).ok()?;
+        (part.peak_bytes() <= available).then_some(part)
+    })
+}
+
+/// Whether a part asked for what showed (`plan_shown`, `key`) no longer
+/// serves: the picture is drawn at another size, all of it shows now, or
+/// what shows has left the part.
+pub(super) fn shown_moved(
+    header: png_decode::Header,
+    view: &View,
+    scale: f32,
+    key: &exact_raster::RasterKey,
+) -> bool {
+    let Some(shown) = view.shown else {
+        return true;
+    };
+    let drawn = drawn_size(header, view.desired, view.object_fit, scale);
+    let full = sized(header, drawn, f32::INFINITY);
+    if (full.0, full.1) != (key.crop.full.width, key.crop.full.height) {
+        return true;
+    }
+    let ask = super::crop::Shown {
+        desired: view.desired,
+        scale,
+        fit: view.object_fit,
+        shown,
+        margin: 0.,
+    };
+    let natural = (header.metadata.natural.width, header.metadata.natural.height);
+    super::crop::shown(natural, key.crop.full, ask).is_none_or(|(x, y, (w, h))| {
+        x < key.crop.x
+            || y < key.crop.y
+            || x + w > key.crop.x + key.pixels.width
+            || y + h > key.crop.y + key.pixels.height
+    })
+}
+
+pub(super) fn plan(
+    header: png_decode::Header,
+    desired: (f32, f32),
+    available: u64,
+) -> Result<png_decode::DecodePlan, Refusal> {
+    let mut pixels = sized(header, desired, WHOLE_SIDE);
     // If even the smallest decode (1x1) exceeds `available`, halving `pixels`
     // can never make it fit; return the requested size so a larger session
     // budget accepts real resolution and a smaller one refuses cleanly as

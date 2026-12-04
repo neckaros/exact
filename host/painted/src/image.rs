@@ -77,7 +77,9 @@ mod package;
 mod priority_tests;
 #[path = "image/plan.rs"]
 mod sizing;
-use sizing::{drawn_pixels, plain_box, plan_view, resize_changes_view, PARTS};
+use sizing::{
+    drawn_pixels, plain_box, plan_shown, plan_view, resize_changes_view, shown_moved, PARTS,
+};
 #[cfg(test)]
 use sizing::{drawn_size, plan, resize_changes_decode};
 pub(crate) mod sampling;
@@ -91,6 +93,9 @@ mod png_decode;
 mod published;
 pub use published::PublishedImage;
 pub(crate) use published::Publisher;
+#[cfg(test)]
+#[path = "image/region_tests.rs"]
+mod region_tests;
 #[path = "image/remote.rs"]
 mod remote;
 pub(crate) use remote::keep_on_disk;
@@ -161,6 +166,12 @@ struct View {
     resized: bool,
     /// The request is for a part of the picture.
     part: bool,
+    /// What shows of the box, as fractions of it, when not all of it does
+    /// (`order::Placement::shown`).
+    shown: Option<[f32; 4]>,
+    /// The request is for the part that shows of a picture larger than it
+    /// (`plan::plan_shown`, #3221): asked again as what shows moves.
+    region: bool,
     /// Retries this showing has made or joined for a URL whose download
     /// failed in a way asking again may mend, and when it next asks
     /// ([`RETRY_AFTER`]): from nothing whenever it leaves the screen or its
@@ -592,6 +603,8 @@ impl Images {
                 rendering: Default::default(),
                 resized: false,
                 part: false,
+                shown: None,
+                region: false,
                 retries: 0,
                 retry_at: None,
                 settled: false,
@@ -688,6 +701,7 @@ impl Images {
             view.visible = placement.visible;
             view.on_screen = placement.visible && placement.on_screen && view.displayed;
             view.rank = placement.rank;
+            view.shown = placement.shown;
             if !view.on_screen {
                 (view.retries, view.retry_at) = (0, None);
             }
@@ -1223,7 +1237,8 @@ impl Images {
                             admission_budget =
                                 admission_budget.min(self.backend.session.unheld_bytes());
                             let smaller = plan_view(header, view, scale, admission_budget);
-                            if smaller.as_ref().is_ok_and(|p| p.pixels != pixels) {
+                            // A part that shows waits: its pixels are what shows.
+                            if !view.region && smaller.as_ref().is_ok_and(|p| p.pixels != pixels) {
                                 self.backend.cancel(request);
                                 view.request = None;
                                 view.requested_demand = None;
@@ -1261,18 +1276,41 @@ impl Images {
                 // A part was cut for the box as it was: any other box (or
                 // fit) gets the whole picture, now and from here on.
                 let recut = view.part
+                    && !view.region
                     && (view.requested_box_pixels != view.box_pixels
                         || view.fit != Some(exact_kernel::ObjectFit::Cover));
                 view.resized |= recut;
+                // The part that showed of a picture larger than it, once what
+                // shows leaves it or the picture is drawn at another size; a
+                // whole picture once only a part of it shows, if the part
+                // is sharper (#3221).
+                let shown = match view.requested_demand {
+                    Some(demand) if view.region => {
+                        shown_moved(header, view, scale, &demand.key)
+                    }
+                    _ => {
+                        view.shown.is_some()
+                            && plan_shown(header, view, scale, admission_budget).is_some()
+                    }
+                };
                 // A changed offered size replaces demand, retaining old pixels.
-                if recut || resize_changes_view(header, view, device_scale) {
+                if recut || shown || (!view.region && resize_changes_view(header, view, device_scale)) {
                     self.backend.cancel(request);
                     view.request = None;
                     view.requested_demand = None;
                 }
             }
             if view.request.is_none() && !matches!(view.refusal, Some(Refusal::DecodeFailed)) {
-                let decode = match plan_view(header, view, scale, admission_budget) {
+                // Of a picture larger than what shows of it, the part that
+                // shows, sharper than the whole decode (#3221).
+                let region = (*PARTS)
+                    .then(|| plan_shown(header, view, scale, admission_budget))
+                    .flatten();
+                let planned = region.map_or_else(
+                    || plan_view(header, view, scale, admission_budget),
+                    Ok,
+                );
+                let decode = match planned {
                     Ok(plan) => plan,
                     Err(e) => {
                         view.refusal = Some(e);
@@ -1288,7 +1326,7 @@ impl Images {
                 // second charge. An SVG is drawn for its box: one a little
                 // larger is another picture (under `fill`, another ratio).
                 let wanted = u64::from(decode.pixels.width) * u64::from(decode.pixels.height);
-                let held = (!header.is_svg())
+                let held = (region.is_none() && !header.is_svg())
                     .then(|| {
                         (self.backend.session).covering(
                             source,
@@ -1307,7 +1345,11 @@ impl Images {
                 // No whole picture to share: one that a box clips to itself
                 // is decoded as the part the box shows (`crop`), unless the
                 // box has changed size under a part before.
-                let cut = (held.is_none() && !view.resized && *PARTS && !header.is_svg())
+                let cut = (region.is_none()
+                    && held.is_none()
+                    && !view.resized
+                    && *PARTS
+                    && !header.is_svg())
                     .then_some(view.fit)
                     .flatten()
                     .and_then(|fit| crop::part(decode.natural(), decode.pixels, view.desired, fit))
@@ -1340,6 +1382,7 @@ impl Images {
                         view.requested_scale = scale;
                         view.requested_device_scale = device_scale;
                         view.part = !decode.crop.whole();
+                        view.region = region.is_some();
                         view.refusal = None;
                         // A picture the cache holds is ready as it is asked
                         // for: taken now, it is in this paint, not the next

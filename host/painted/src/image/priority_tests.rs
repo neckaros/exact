@@ -183,6 +183,7 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
                 on_screen: false,
                 rank: RANK_AHEAD_BASE + 300,
                 zoom: 1.,
+                shown: None,
             }
         } else {
             Placement {
@@ -190,6 +191,7 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
                 on_screen: true,
                 rank: 50,
                 zoom: 4.,
+                shown: None,
             }
         }
     });
@@ -218,6 +220,7 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
                 on_screen: true,
                 rank: 5,
                 zoom: 1.,
+                shown: None,
             }
         } else {
             Placement {
@@ -225,6 +228,7 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
                 on_screen: true,
                 rank: 50,
                 zoom: 4.,
+                shown: None,
             }
         }
     });

@@ -31,7 +31,8 @@ pub(super) struct Header {
     pub(super) animated: bool,
     #[cfg(any(
         not(any(target_os = "android", windows, target_os = "macos")),
-        all(target_os = "macos", test)
+        all(target_os = "macos", test),
+        windows
     ))]
     format: PlatformFormat,
     #[cfg(windows)]
@@ -75,7 +76,8 @@ impl Header {
             animated: matches!(_format, PlatformFormat::WebpAnimated | PlatformFormat::Gif),
             #[cfg(any(
                 not(any(target_os = "android", windows, target_os = "macos")),
-                all(target_os = "macos", test)
+                all(target_os = "macos", test),
+                windows
             ))]
             format: _format,
             #[cfg(windows)]
@@ -233,7 +235,8 @@ pub(super) fn inspect_png(
                 animated,
                 #[cfg(any(
                     not(any(target_os = "android", windows, target_os = "macos")),
-                    all(target_os = "macos", test)
+                    all(target_os = "macos", test),
+                    windows
                 ))]
                 format: PlatformFormat::None,
                 #[cfg(windows)]
@@ -326,15 +329,26 @@ impl DecodePlan {
         } else {
             scratch
         };
-        // WIC codecs may cache a complete source frame (notably GIF/WebP).
+        // WIC codecs may cache a complete source frame (notably GIF/WebP),
+        // and a progressive JPEG's decoder keeps the whole frame's DCT
+        // coefficients (measured: 3 bytes a pixel at 4:2:0; charged 4).
         // Charge that backing even when the requested thumbnail is small.
+        // A baseline JPEG's decoder hands out rows as it decodes them, with
+        // no frame behind them (measured, #3222: a 12 MP one scaled to
+        // 1868 px peaked at 11 MB beside its 10 MB of output, a 50 MP one to
+        // 2048 px at 12 MB): only the eighth, quarter or half its DCT
+        // reduces to for a small decode (`windows::reduced`) is held.
         #[cfg(windows)]
-        let scratch = if header.color == PLATFORM {
+        let scratch = if header.color != PLATFORM {
+            scratch
+        } else if header.format == PlatformFormat::Jpeg {
+            let reduced = wic_reduction((natural.width, natural.height), pixels)
+                .map_or(0, |(w, h)| (u64::from(w) * 3).next_multiple_of(4) * u64::from(h));
+            scratch.checked_add(reduced).ok_or(Refusal::Overflow)?
+        } else {
             scratch
                 .checked_add(u64::from(natural.width) * u64::from(natural.height) * 4)
                 .ok_or(Refusal::Overflow)?
-        } else {
-            scratch
         };
         // ImageIO may retain a full source decode, a sampled thumbnail and
         // CFData's copy of the encoded bytes alongside the crop's output.
@@ -441,12 +455,19 @@ impl DecodePlan {
         if (pixels.0, pixels.1) == (full.width, full.height) {
             return Ok(self);
         }
-        let cost = DecodeCost::checked(
-            u64::from(pixels.0) * 4,
-            pixels.1,
-            self.cost.scratch_bytes,
-            0,
-        )?;
+        // A turned part is copied out and turned alone (`windows::decode_in`):
+        // the turn holds the part, not the whole the plan charged for it.
+        #[cfg(windows)]
+        let scratch = if self.header.orientation != 1 {
+            let whole = u64::from(full.width) * u64::from(full.height) * 4;
+            let part = u64::from(pixels.0) * u64::from(pixels.1) * 4;
+            self.cost.scratch_bytes.saturating_sub(whole) + part
+        } else {
+            self.cost.scratch_bytes
+        };
+        #[cfg(not(windows))]
+        let scratch = self.cost.scratch_bytes;
+        let cost = DecodeCost::checked(u64::from(pixels.0) * 4, pixels.1, scratch, 0)?;
         Ok(Self {
             pixels: PixelSize {
                 width: pixels.0,
@@ -579,6 +600,30 @@ pub(super) fn pure_platform_scratch(header: Header, pixels: (u32, u32)) -> Resul
         .and_then(|n| n.checked_add(area))
         .ok_or(Refusal::Overflow)
 }
+
+/// The size a colour JPEG's WIC decoder reduces a frame of `natural` to
+/// while decoding (an eighth, a quarter or a half, in its DCT) for a decode
+/// at `wanted`: the smallest that divides the frame exactly and is still
+/// twice `wanted` (`windows::reduced` says why). The reduced frame is held
+/// whole, 3 bytes a pixel: one larger than [`WIC_REDUCED_BYTES`] is not
+/// made, and WIC's scaler reads the frame's rows as the decoder hands them
+/// out instead (a 50 MP photo fitted to 1868 px: half its frame would be
+/// 37 MB). The same in the stored grid and the upright one.
+#[cfg(windows)]
+pub(super) fn wic_reduction(natural: (u32, u32), wanted: (u32, u32)) -> Option<(u32, u32)> {
+    let least = (wanted.0.checked_mul(2)?, wanted.1.checked_mul(2)?);
+    [8, 4, 2]
+        .into_iter()
+        .filter(|by| natural.0 % by == 0 && natural.1 % by == 0)
+        .map(|by| (natural.0 / by, natural.1 / by))
+        .find(|size| size.0 >= least.0 && size.1 >= least.1)
+        .filter(|(w, h)| (u64::from(*w) * 3).next_multiple_of(4) * u64::from(*h) <= WIC_REDUCED_BYTES)
+}
+
+/// The largest frame a JPEG's WIC decoder is asked to reduce to and hold
+/// (`wic_reduction`): a quarter of a decode's 32 MiB.
+#[cfg(windows)]
+const WIC_REDUCED_BYTES: u64 = SESSION_BYTES / 4;
 
 fn area_scratch(header: Header, pixels: (u32, u32)) -> u64 {
     let natural = header.metadata.natural;

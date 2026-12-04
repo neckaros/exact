@@ -62,6 +62,68 @@ pub(super) fn part(
     (w > 0 && h > 0 && part * 8 <= whole * 7).then_some((x, y, (w, h)))
 }
 
+/// What shows of a box a picture is drawn in, for [`shown`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Shown {
+    /// The box, in device pixels, and the scale they are at.
+    pub desired: (f32, f32),
+    pub scale: f32,
+    pub fit: ObjectFit,
+    /// What shows of the box, as fractions of it: x, y, width, height.
+    pub shown: [f32; 4],
+    /// How much more to keep on each side, as a share of what shows.
+    pub margin: f32,
+}
+
+/// The part of a picture of `natural` size, decoded whole at `full`, that
+/// shows when only `ask.shown` of its box does (a zoomed photo in a stage
+/// that clips it, #3221), widened by the margin and two pixels each side:
+/// where it starts in the whole decode and its size. `None` when no part
+/// of the picture shows, and for a part that saves less than an eighth of
+/// the pixels.
+pub(super) fn shown(
+    natural: (u32, u32),
+    full: PixelSize,
+    ask: Shown,
+) -> Option<(u32, u32, (u32, u32))> {
+    let (bw, bh) = (ask.desired.0 / ask.scale, ask.desired.1 / ask.scale);
+    let [sx, sy, sw, sh] = ask.shown;
+    let (sx, sy, sw, sh) = (sx * bw, sy * bh, sw * bw, sh * bh);
+    // The picture as drawn in the box (`paint::object_fit`).
+    let (dx, dy, dw, dh) = crate::paint::object_fit(
+        natural,
+        ask.fit,
+        &exact_kernel::object::Position::default(),
+        (0., 0., bw, bh),
+        &exact_kernel::Env::default(),
+    )?;
+    if !(dw > 0. && dh > 0.) {
+        return None;
+    }
+    let (mx, my) = (sw * ask.margin, sh * ask.margin);
+    let left = ((sx - mx - dx) / dw).max(0.);
+    let top = ((sy - my - dy) / dh).max(0.);
+    let right = ((sx + sw + mx - dx) / dw).min(1.);
+    let bottom = ((sy + sh + my - dy) / dh).min(1.);
+    if !(right > left && bottom > top) {
+        return None;
+    }
+    let axis = |from: f32, to: f32, pixels: u32| {
+        let from = ((from * pixels as f32).floor() as u32).saturating_sub(2);
+        let to = ((to * pixels as f32).ceil() as u32)
+            .saturating_add(2)
+            .min(pixels);
+        (from.min(to), to - from.min(to))
+    };
+    let (x, w) = axis(left, right, full.width);
+    let (y, h) = axis(top, bottom, full.height);
+    let (part, whole) = (
+        u64::from(w) * u64::from(h),
+        u64::from(full.width) * u64::from(full.height),
+    );
+    (w > 0 && h > 0 && part * 8 <= whole * 7).then_some((x, y, (w, h)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +292,48 @@ mod tests {
             part((0, 300), size(400, 300), (10.0, 10.0), ObjectFit::Cover),
             None
         );
+    }
+
+    /// A 3000×2000 photo contained in a 6000×4000 box (a zoomed viewer) of
+    /// which the middle half shows: that half, a quarter of it more on each
+    /// side and two pixels. A picture letterboxed in a box of another shape
+    /// is cut where it is drawn, not where the box is.
+    #[test]
+    fn shown_keeps_the_part_of_the_picture_that_shows() {
+        let ask = |desired, shown, margin| Shown {
+            desired,
+            scale: 2.,
+            fit: ObjectFit::Contain,
+            shown,
+            margin,
+        };
+        let photo = |desired, part, margin| {
+            super::shown((3000, 2000), size(3000, 2000), ask(desired, part, margin))
+        };
+        let zoomed = (12000., 8000.);
+        assert_eq!(
+            photo(zoomed, [0.25, 0.25, 0.5, 0.5], 0.25),
+            Some((373, 248, (2254, 1504)))
+        );
+        assert_eq!(
+            photo(zoomed, [0.25, 0.25, 0.5, 0.5], 0.),
+            Some((748, 498, (1504, 1004)))
+        );
+        // At an edge the part stops at the picture's.
+        assert_eq!(
+            photo(zoomed, [0., 0., 0.5, 0.5], 0.25),
+            Some((0, 0, (1877, 1252)))
+        );
+        // Nearly all of it shows: the whole.
+        assert_eq!(photo(zoomed, [0.02, 0.02, 0.96, 0.96], 0.), None);
+        // A 12000×6000 box draws the 3:2 picture 9000 wide from 1500: its
+        // left half shows the picture's first third, and its first tenth
+        // only the letterbox.
+        let wide = (24000., 12000.);
+        assert_eq!(
+            photo(wide, [0., 0., 0.5, 1.], 0.),
+            Some((0, 0, (1502, 2000)))
+        );
+        assert_eq!(photo(wide, [0., 0., 0.1, 1.], 0.), None);
     }
 }

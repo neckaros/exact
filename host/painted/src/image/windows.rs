@@ -165,8 +165,36 @@ fn decode_in(
             8 => WICBitmapTransformRotate270,
             _ => WICBitmapTransformRotate0,
         };
+        let part = !plan.crop.whole();
         let source = if transform == WICBitmapTransformRotate0 {
             scaled
+        } else if part {
+            // A part of a turned picture (a zoomed photo's, #3221): its rows
+            // in the stored grid, copied out and turned alone, so the turn
+            // never holds the whole frame.
+            let (x, y) = (plan.crop.x, plan.crop.y);
+            let (w, h) = (plan.pixels.width, plan.pixels.height);
+            let (fw, fh) = (full.width, full.height);
+            let (sx, sy, sw, sh) = match plan.header.orientation {
+                2 => (fw - x - w, y, w, h),
+                3 => (fw - x - w, fh - y - h, w, h),
+                4 => (x, fh - y - h, w, h),
+                5 => (y, x, h, w),
+                6 => (y, fw - x - w, h, w),
+                7 => (fh - y - h, fw - x - w, h, w),
+                8 => (fh - y - h, x, h, w),
+                _ => (x, y, w, h),
+            };
+            let stored_part = factory
+                .CreateBitmapFromSourceRect(&scaled, sx, sy, sw, sh)
+                .map_err(|_| Refusal::DecodeFailed)?;
+            let oriented = factory
+                .CreateBitmapFlipRotator()
+                .map_err(|_| Refusal::DecodeFailed)?;
+            oriented
+                .Initialize(&stored_part, transform)
+                .map_err(|_| Refusal::DecodeFailed)?;
+            oriented.cast().map_err(|_| Refusal::DecodeFailed)?
         } else {
             let oriented = factory
                 .CreateBitmapFlipRotator()
@@ -181,9 +209,15 @@ fn decode_in(
         }
         let mut pixels =
             Pixmap::new(plan.pixels.width, plan.pixels.height).ok_or(Refusal::InvalidDimensions)?;
+        // A turned part is its own bitmap already.
+        let from = if part && transform != WICBitmapTransformRotate0 {
+            (0, 0)
+        } else {
+            (plan.crop.x as i32, plan.crop.y as i32)
+        };
         let rect = WICRect {
-            X: plan.crop.x as i32,
-            Y: plan.crop.y as i32,
+            X: from.0,
+            Y: from.1,
             Width: plan.pixels.width as i32,
             Height: plan.pixels.height as i32,
         };
@@ -272,8 +306,8 @@ unsafe fn scale(
 /// `IWICBitmapSourceTransform` is how a decoder is asked for a size:
 /// https://learn.microsoft.com/windows/win32/api/wincodec/nn-wincodec-iwicbitmapsourcetransform
 ///
-/// The bitmap holds at most a quarter of the frame's pixels, within the
-/// whole frame the plan's scratch allows a WIC decoder.
+/// The bitmap holds at most a quarter of the frame's pixels, which the
+/// plan's scratch charges (`png_decode::wic_reduction`).
 ///
 /// # Safety
 /// The caller is in the apartment `factory` was made in.
@@ -284,12 +318,7 @@ unsafe fn reduced(
     wanted: (u32, u32),
 ) -> Option<IWICBitmap> {
     unsafe {
-        let least = (wanted.0.checked_mul(2)?, wanted.1.checked_mul(2)?);
-        let (width, height) = [8, 4, 2]
-            .into_iter()
-            .filter(|by| natural.0 % by == 0 && natural.1 % by == 0)
-            .map(|by| (natural.0 / by, natural.1 / by))
-            .find(|size| size.0 >= least.0 && size.1 >= least.1)?;
+        let (width, height) = crate::image::png_decode::wic_reduction(natural, wanted)?;
         let transform: IWICBitmapSourceTransform = frame.cast().ok()?;
         let mut closest = (width, height);
         transform

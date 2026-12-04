@@ -1340,3 +1340,62 @@ fn a_part_is_the_whole_decodes_pixels() {
         "a part of a part"
     );
 }
+
+/// A baseline JPEG's decoder hands out rows with no frame behind them, so
+/// a large photo's fitted decode is charged its output and the reduced DCT
+/// it scales from, and fits a decode's 32 MiB (#3222); a progressive one
+/// keeps every coefficient of the frame and is charged it.
+#[cfg(windows)]
+#[test]
+fn windows_charges_a_baseline_jpeg_its_rows_and_a_progressive_one_its_frame() {
+    use super::png_decode::{Header, PlatformFormat};
+    let jpeg = |width, height, format| {
+        Header::platform_format(
+            exact_raster::Metadata {
+                natural: exact_raster::PixelSize { width, height },
+                encoded_bytes: 8 << 20,
+                header_bytes: 64,
+            },
+            format,
+        )
+    };
+    let budget = exact_raster::SESSION_BYTES;
+    for (w, h) in [(4000, 3000), (8160, 6120)] {
+        let photo = jpeg(w, h, PlatformFormat::Jpeg);
+        for desired in [(1868., 1401.), (w as f32, h as f32)] {
+            let plan = super::plan(photo, desired, budget).unwrap();
+            assert!(
+                plan.pixels.width <= 2048 && plan.pixels.width >= 1868,
+                "{w}x{h} at {desired:?}: {:?}, {} bytes",
+                plan.pixels,
+                plan.peak_bytes()
+            );
+            assert!(
+                plan.peak_bytes() <= budget,
+                "{w}x{h} at {desired:?}: {} > {budget}",
+                plan.peak_bytes()
+            );
+        }
+        // The part that shows at full resolution costs its pixels and the
+        // encoded file, whatever the photo's size.
+        let whole = DecodePlan::new(photo, (w, h)).unwrap();
+        let part = whole.part(w / 4, h / 4, (1712, 700)).unwrap();
+        let encoded = 8 << 20;
+        assert!(
+            part.peak_bytes() < 1712 * 700 * 4 + encoded + (2 << 20),
+            "{}",
+            part.peak_bytes()
+        );
+
+        let progressive = jpeg(w, h, PlatformFormat::JpegProgressive);
+        let plan = DecodePlan::new(progressive, (1868, 1401)).unwrap();
+        assert!(plan.peak_bytes() >= u64::from(w) * u64::from(h) * 4);
+    }
+    // A thumbnail of a large photo is charged the eighth its DCT reduces to
+    // (1000×750, 3 bytes a pixel) beside the file.
+    let photo = jpeg(8000, 6000, PlatformFormat::Jpeg);
+    let thumb = DecodePlan::new(photo, (200, 150)).unwrap();
+    let file = 8 << 20;
+    assert!(thumb.peak_bytes() >= file + 1000 * 750 * 3);
+    assert!(thumb.peak_bytes() < file + (4 << 20), "{}", thumb.peak_bytes());
+}

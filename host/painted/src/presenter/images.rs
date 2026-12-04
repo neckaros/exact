@@ -81,9 +81,16 @@ impl<D: DataSource> Presenter<D> {
                     && n.props.str(PropId::ImageSource) == Some(event.source.as_str())
             }) && self.images.assignment(event.id) == Some(event.assignment);
             // Its `load`, or its `error` with the reason (as Apple sends it).
+            // A picture that fails is named in the journal too, heard or not,
+            // so an app that does not listen still says why (#3222).
             let (kind, sent) = match event.error {
                 None => (EventKind::Load, Event::Load),
-                Some(message) => (EventKind::Error, Event::Media(EventKind::Error, message)),
+                Some(message) => {
+                    let source: String = event.source.chars().take(160).collect();
+                    let cut = if source.len() < event.source.len() { "…" } else { "" };
+                    self.host.log(format!("image \"{source}{cut}\" not shown: {message}"));
+                    (EventKind::Error, Event::Media(EventKind::Error, message))
+                }
             };
             if !same || !(self.host.runner().handlers_of(event.id)).contains(&kind) {
                 continue;
@@ -359,6 +366,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: true,
                     rank: 1,
                     zoom: 1.,
+                    shown: None,
                 };
             }
             let zoom = if has_picture_zoom {
@@ -373,6 +381,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: false,
                     rank: RANK_UNPLACED,
                     zoom,
+                    shown: None,
                 };
             }
             let Some((i, b)) = boxes(&id) else {
@@ -383,6 +392,7 @@ impl<D: DataSource> Presenter<D> {
                             on_screen: false,
                             rank: RANK_UNPLACED,
                             zoom,
+                            shown: None,
                         },
                         |n| {
                             let f = n.frame;
@@ -397,6 +407,7 @@ impl<D: DataSource> Presenter<D> {
                                 on_screen,
                                 rank,
                                 zoom,
+                                shown: None,
                             }
                         },
                     );
@@ -406,6 +417,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: false,
                     rank: RANK_UNPLACED,
                     zoom,
+                    shown: None,
                 };
             };
             let (mut x, mut y, w, h) = b.rect;
@@ -434,11 +446,17 @@ impl<D: DataSource> Presenter<D> {
             } else {
                 on_screen
             };
+            // Under a zoomable scroller the box is not drawn at its own size:
+            // what shows of it is not measured there.
+            let shown = (zoom == 1.)
+                .then(|| crate::image::order::shown_part((x, y, w, h), clip, viewport))
+                .flatten();
             Placement {
                 visible,
                 on_screen,
                 rank,
                 zoom,
+                shown,
             }
         };
         let reports = (self.images).sync_placed(host.kernel(), &live, self.brush.scale, &placed);
