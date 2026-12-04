@@ -598,6 +598,17 @@ impl<D: DataSource> Presenter<D> {
         (error, self.prevented_since(from))
     }
 
+    /// Whether a wheel at a viewport point is heard tick by tick: a canvas
+    /// there takes input, or a node from the hit up hears `wheel`. A host
+    /// that sums a wheel's ticks between frames (#3125) sends these ticks
+    /// one at a time, so each is its own `wheel` event, as the web's.
+    pub fn wheel_heard_at(&mut self, x: f32, y: f32) -> bool {
+        let Some(hit) = self.hit(x, y) else {
+            return false;
+        };
+        self.surfaces.wants_input(hit) || self.pointer_node(hit, &[EventKind::Wheel]).is_some()
+    }
+
     /// DOM's `wheel` at a viewport point (studio diary R3): every enabled
     /// node from the hit up that hears it, innermost first, as it bubbles,
     /// each with its `WheelEvent` (pixels, the web's sign), until one calls

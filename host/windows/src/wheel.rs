@@ -9,19 +9,163 @@ use winit::event::MouseScrollDelta;
 // https://github.com/microsoft/microsoft-ui-xaml/blob/main/controls/dev/ScrollPresenter/ScrollPresenter.cpp
 pub(super) const LINE: f32 = 16.;
 
-#[cfg(windows)]
-pub(super) fn dispatch<D: DataSource>(
+/// One `WM_MOUSEWHEEL` or `WM_MOUSEHWHEEL`, as winit gives it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Tick {
+    /// Notches (winit's `LineDelta`, the message's distance over
+    /// `WHEEL_DELTA`): a notched wheel's whole numbers, or a precision
+    /// touchpad's or high-resolution wheel's fractions.
+    Lines(f32, f32),
+    /// Logical pixels, the web's sign (winit's `PixelDelta`).
+    Pixels(f32, f32),
+}
+impl Tick {
+    #[cfg(windows)]
+    pub(super) fn of(delta: MouseScrollDelta, scale: f64) -> Self {
+        match delta {
+            MouseScrollDelta::LineDelta(x, y) => Self::Lines(x, y),
+            MouseScrollDelta::PixelDelta(position) => {
+                let (dx, dy) = pixels(position, scale);
+                Self::Pixels(dx, dy)
+            }
+        }
+    }
+    fn kind(self) -> Kind {
+        match self {
+            Self::Lines(x, y) if whole_lines(x, y) => Kind::Notches,
+            Self::Lines(..) => Kind::Fine,
+            Self::Pixels(..) => Kind::Pixels,
+        }
+    }
+    fn delta(self) -> (f32, f32) {
+        match self {
+            Self::Lines(x, y) | Self::Pixels(x, y) => (x, y),
+        }
+    }
+}
+
+/// How a run of ticks scrolls: a wheel's notches, fine ticks (taken for a
+/// touchpad's: `whole_lines`), or pixels. A sum keeps its ticks' kind, so
+/// fractions that add up to whole notches still rest as a touchpad's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Notches,
+    Fine,
+    Pixels,
+}
+
+/// A wheel's ticks since the last frame, summed and applied once, at the
+/// frame (#3125). Each tick's pass (the scrollers under the pointer, the
+/// `wheel` event, the scroll) can take longer than the ticks come: at 100
+/// notches a second on a large list, `WM_MOUSEWHEEL` queued without end and
+/// Windows, which sends `WM_PAINT` only once the queue is empty, drew no
+/// frame until the wheel stopped, then caught up for seconds. Summed, a
+/// tick costs nothing until the frame, and the frame scrolls once.
+///
+/// A sum holds one run: ticks of one kind, turning each axis the same way,
+/// under one scroller. Anything else is applied first, in order, so the
+/// order of the person's acts holds: another kind of tick or a turn the
+/// other way ([`Ticks::tick`]), the pointer leaving the scroller the run
+/// scrolls ([`Ticks::moved`]), and any other input (the host flushes,
+/// [`Ticks::flush`]). Where a node hears `wheel` or a canvas takes input
+/// the ticks go one by one, as before: each is its own event.
+#[derive(Debug, Default)]
+pub(super) struct Ticks {
+    run: Option<Run>,
+}
+
+#[derive(Debug)]
+struct Run {
+    /// Where the run's first tick was: the run scrolls what is there.
+    at: (f32, f32),
+    kind: Kind,
+    sum: (f32, f32),
+    /// The box of the scroller under `at`, in the viewport, looked up when
+    /// the pointer first moves during the run: `None` before, and
+    /// `Some(None)` for the page, which every point of the window is over.
+    port: Option<Option<[f32; 4]>>,
+}
+
+impl Ticks {
+    /// Whether ticks wait for the frame.
+    pub(super) fn pending(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// A tick at `at`: added to the run, or, after the run is applied, the
+    /// start of a new one, or applied now where the ticks are heard one by
+    /// one. `counts` are Windows' lines and characters per notch.
+    pub(super) fn tick<D: DataSource>(
+        &mut self,
+        presenter: &mut Presenter<D>,
+        at: (f32, f32),
+        tick: Tick,
+        counts: [u32; 2],
+    ) {
+        let (kind, (x, y)) = (tick.kind(), tick.delta());
+        if x == 0. && y == 0. {
+            return;
+        }
+        if let Some(run) = &mut self.run {
+            let same = |a: f32, b: f32| a == 0. || b == 0. || (a > 0.) == (b > 0.);
+            if run.kind == kind && same(run.sum.0, x) && same(run.sum.1, y) {
+                run.sum = (run.sum.0 + x, run.sum.1 + y);
+                return;
+            }
+            self.flush(presenter, counts);
+        }
+        if presenter.wheel_heard_at(at.0, at.1) {
+            return apply(presenter, at, kind, (x, y), counts);
+        }
+        self.run = Some(Run {
+            at,
+            kind,
+            sum: (x, y),
+            port: None,
+        });
+    }
+
+    /// The pointer moved to `to`: a run whose scroller it left is applied
+    /// first, where it was.
+    pub(super) fn moved<D: DataSource>(
+        &mut self,
+        presenter: &mut Presenter<D>,
+        to: (f32, f32),
+        counts: [u32; 2],
+    ) {
+        let Some(run) = &mut self.run else { return };
+        let port = *run.port.get_or_insert_with(|| {
+            let under = presenter.scrollers_at(run.at.0, run.at.1);
+            under.chain.first().map(|s| s.port)
+        });
+        let inside = port.is_none_or(|[x, y, w, h]| {
+            to.0 >= x && to.0 < x + w && to.1 >= y && to.1 < y + h
+        });
+        if !inside {
+            self.flush(presenter, counts);
+        }
+    }
+
+    /// Applies the run, if any: at the frame, and before any other input.
+    pub(super) fn flush<D: DataSource>(&mut self, presenter: &mut Presenter<D>, counts: [u32; 2]) {
+        if let Some(run) = self.run.take() {
+            apply(presenter, run.at, run.kind, run.sum, counts);
+        }
+    }
+}
+
+fn apply<D: DataSource>(
     presenter: &mut Presenter<D>,
     at: (f32, f32),
-    delta: MouseScrollDelta,
-    scale: f64,
+    kind: Kind,
+    delta: (f32, f32),
+    counts: [u32; 2],
 ) {
-    match delta {
-        MouseScrollDelta::PixelDelta(position) => {
-            let (dx, dy) = pixels(position, scale);
-            presenter.touchpad_at(at.0, at.1, dx, dy);
+    match kind {
+        Kind::Pixels => presenter.touchpad_at(at.0, at.1, delta.0, delta.1),
+        Kind::Notches | Kind::Fine => {
+            dispatch_lines(presenter, at, delta, counts, kind == Kind::Fine)
         }
-        MouseScrollDelta::LineDelta(x, y) => dispatch_lines(presenter, at, (x, y), preferences()),
     }
 }
 
@@ -30,13 +174,14 @@ fn dispatch_lines<D: DataSource>(
     at: (f32, f32),
     (x, y): (f32, f32),
     counts: [u32; 2],
+    touchpad: bool,
 ) {
     let chain = presenter.scrollers_at(at.0, at.1).chain;
     let (dx, dy) = notches((-x, -y), counts, &chain, presenter.viewport());
-    if whole_lines(x, y) {
-        presenter.wheel_at(at.0, at.1, dx, dy);
-    } else {
+    if touchpad {
         presenter.touchpad_at(at.0, at.1, dx, dy);
+    } else {
+        presenter.wheel_at(at.0, at.1, dx, dy);
     }
 }
 
@@ -60,7 +205,7 @@ fn pixels(at: winit::dpi::PhysicalPosition<f64>, scale: f64) -> (f32, f32) {
 
 #[allow(unsafe_code)]
 #[cfg(windows)]
-fn preferences() -> [u32; 2] {
+pub(super) fn preferences() -> [u32; 2] {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
     };
@@ -268,7 +413,7 @@ mod tests {
             for _ in 0..ticks {
                 t += 8.;
                 p.advance(t);
-                dispatch_lines(&mut p, (200., y), (0., -lines), counts);
+                dispatch_lines(&mut p, (200., y), (0., -lines), counts, !whole_lines(0., -lines));
                 p.frame();
                 seen.push(p.scroll_of(id).1);
             }
@@ -311,6 +456,191 @@ mod tests {
         let (seen, rested) = run(pager, 600., 1., [3, 3], 3);
         assert_eq!(seen, [400., 800., 1200.]);
         assert_eq!(rested, 1200.);
+    }
+
+    /// Two lists side by side, the left one hearing `wheel` when `heard`.
+    fn summing(heard: bool) -> exact_painted::Presenter<()> {
+        use exact_painted::{presenter::PainterChoice, Presenter};
+
+        let wheel = if heard { " wheel=heard" } else { "" };
+        let source = format!(
+            r#"component App
+  state seen = ""
+  action heard(e: WheelEvent)
+    seen = `${{seen}} ${{e.deltaY}}`
+  view
+    column width=800 height=440
+      row width=800 height=400
+        scroll testId="left" width=400 height=400{wheel}
+          box width=400 height=4000
+        scroll testId="right" width=400 height=400
+          box width=400 height=4000
+      text seen testId="log" height=40
+"#
+        );
+        let plan = contract::compile(&source).unwrap().encode();
+        let (mut p, error) = Presenter::boot_with(
+            &plan,
+            (),
+            (800., 440.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.frame();
+        p
+    }
+
+    fn node(p: &exact_painted::Presenter<()>, test_id: &str) -> u32 {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+    }
+
+    fn log(p: &exact_painted::Presenter<()>) -> String {
+        let k = p.host().kernel();
+        let node = k.node_by_key(k.find_by_test_id("log")[0]).unwrap();
+        let text = node.props.str(exact_kernel::PropId::Text);
+        text.unwrap_or_default().to_string()
+    }
+
+    /// Ticks wait for the frame and scroll there once, as far as each one
+    /// would have (#3125).
+    #[test]
+    fn a_frame_s_notches_scroll_once_as_far_as_each_would() {
+        let mut p = summing(false);
+        let left = node(&p, "left");
+        let mut ticks = Ticks::default();
+        for _ in 0..5 {
+            ticks.tick(&mut p, (200., 200.), Tick::Lines(0., -1.), [3, 3]);
+        }
+        assert!(ticks.pending());
+        assert_eq!(p.scroll_of(left), (0., 0.), "nothing before the frame");
+        ticks.flush(&mut p, [3, 3]);
+        p.frame();
+        assert!(!ticks.pending());
+        assert_eq!(p.scroll_of(left), (0., 240.), "5 notches of 3 lines");
+
+        // The same five, one by one.
+        let mut q = summing(false);
+        for _ in 0..5 {
+            dispatch_lines(&mut q, (200., 200.), (0., -1.), [3, 3], false);
+            q.frame();
+        }
+        assert_eq!(q.scroll_of(node(&q, "left")), p.scroll_of(left));
+
+        // Pixels sum as pixels.
+        let mut ticks = Ticks::default();
+        for _ in 0..4 {
+            ticks.tick(&mut p, (200., 200.), Tick::Pixels(0., 10.5), [3, 3]);
+        }
+        ticks.flush(&mut p, [3, 3]);
+        p.frame();
+        assert_eq!(p.scroll_of(left), (0., 282.));
+    }
+
+    /// A turn the other way, another kind of tick, or the pointer leaving
+    /// the scroller applies the run first, so the order of the acts holds.
+    #[test]
+    fn a_run_ends_before_what_comes_after_it() {
+        let mut p = summing(false);
+        let (left, right) = (node(&p, "left"), node(&p, "right"));
+        let mut ticks = Ticks::default();
+        ticks.tick(&mut p, (200., 200.), Tick::Lines(0., -1.), [3, 3]);
+        ticks.tick(&mut p, (200., 200.), Tick::Lines(0., -1.), [3, 3]);
+        // Back up: the two down are applied, then the one up waits.
+        ticks.tick(&mut p, (200., 200.), Tick::Lines(0., 1.), [3, 3]);
+        p.frame();
+        assert_eq!(p.scroll_of(left), (0., 96.));
+        ticks.flush(&mut p, [3, 3]);
+        p.frame();
+        assert_eq!(p.scroll_of(left), (0., 48.));
+
+        // A pixel tick after a notch: the notch first.
+        ticks.tick(&mut p, (200., 200.), Tick::Lines(0., -1.), [3, 3]);
+        ticks.tick(&mut p, (200., 200.), Tick::Pixels(0., 2.), [3, 3]);
+        p.frame();
+        assert_eq!(p.scroll_of(left), (0., 96.));
+        ticks.flush(&mut p, [3, 3]);
+        p.frame();
+        assert_eq!(p.scroll_of(left), (0., 98.));
+
+        // A move inside the list keeps the run; one to the other list
+        // applies it where it was turned.
+        ticks.tick(&mut p, (200., 200.), Tick::Lines(0., -1.), [3, 3]);
+        ticks.moved(&mut p, (300., 250.), [3, 3]);
+        assert!(ticks.pending());
+        ticks.moved(&mut p, (600., 250.), [3, 3]);
+        assert!(!ticks.pending());
+        ticks.tick(&mut p, (600., 250.), Tick::Lines(0., -1.), [3, 3]);
+        ticks.flush(&mut p, [3, 3]);
+        p.frame();
+        assert_eq!(p.scroll_of(left), (0., 146.));
+        assert_eq!(p.scroll_of(right), (0., 48.));
+    }
+
+    /// Where a node hears `wheel`, each tick is its own event, at once.
+    #[test]
+    fn a_heard_wheel_gets_each_tick() {
+        let mut p = summing(true);
+        let left = node(&p, "left");
+        let mut ticks = Ticks::default();
+        for _ in 0..3 {
+            ticks.tick(&mut p, (200., 200.), Tick::Lines(0., -1.), [3, 3]);
+            assert!(!ticks.pending());
+        }
+        p.frame();
+        assert_eq!(log(&p), " 48 48 48");
+        assert_eq!(p.scroll_of(left), (0., 144.));
+        // The list beside it, which nothing hears, sums.
+        ticks.tick(&mut p, (600., 200.), Tick::Lines(0., -1.), [3, 3]);
+        assert!(ticks.pending());
+    }
+
+    /// Fine ticks that add up to whole notches still rest as a touchpad's:
+    /// on a mandatory pager, 16 pt springs back where a notch would turn
+    /// the page.
+    #[test]
+    fn summed_fine_ticks_stay_a_touchpad_s() {
+        use exact_painted::{presenter::PainterChoice, Presenter};
+
+        let source = r#"component App
+  view
+    scroll testId="pager" width=400 height=400 scroll-snap-type="y mandatory"
+      column
+        for i in [0, 1, 2, 3, 4] key=i
+          view width=400 height=400 flex-shrink=0 scroll-snap-align="start"
+"#;
+        let plan = contract::compile(source).unwrap().encode();
+        let rest = |tick: Tick, times: usize| {
+            let (mut p, _) = Presenter::boot_with(
+                &plan,
+                (),
+                (400., 400.),
+                1.,
+                Default::default(),
+                PainterChoice::Cpu,
+            )
+            .unwrap();
+            p.frame();
+            let pager = node(&p, "pager");
+            let mut t = p.host().now();
+            let mut ticks = Ticks::default();
+            for _ in 0..times {
+                ticks.tick(&mut p, (200., 200.), tick, [1, 1]);
+            }
+            ticks.flush(&mut p, [1, 1]);
+            t += 8.;
+            p.advance(t);
+            p.frame();
+            t += 100.;
+            p.advance(t);
+            p.frame();
+            p.scroll_of(pager).1
+        };
+        assert_eq!(rest(Tick::Lines(0., -1. / 12.), 12), 0.);
+        assert_eq!(rest(Tick::Lines(0., -1.), 1), 400.);
     }
 
     #[cfg(windows)]

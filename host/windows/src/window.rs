@@ -66,6 +66,8 @@ struct App<D: DataSource> {
     /// release may go to another window.
     unheard: bool,
     clicks: crate::clicks::Clicks,
+    /// The wheel's ticks since the last frame (#3125).
+    wheel: crate::wheel::Ticks,
     touches: crate::touch::Touches,
     scale: f64,
     refit_after_scale: bool,
@@ -333,6 +335,7 @@ pub(super) fn run<D: DataSource + Default + 'static, const DEVELOPMENT: bool>(
         focused: true,
         cursor: CursorIcon::Default,
         clicks: Default::default(),
+        wheel: Default::default(),
         touches: Default::default(),
         buttons: 0,
         unheard: false,
@@ -542,6 +545,12 @@ impl<D: DataSource + Default + 'static> App<D> {
         counters::service(counters::DRAW);
         let service_span = crate::probe::Span::new("draw service", counters::DRAW);
         let generation = p.host().runner().generation();
+        // The wheel's ticks since the last frame, as one (#3125).
+        if self.wheel.pending() {
+            let wheel = &mut self.wheel;
+            let counts = crate::wheel::preferences();
+            p.person(now, |p| wheel.flush(p, counts));
+        }
         p.pump(now);
         // A presented frame: its tasks, then the hatches' ticks and due
         // `after`s (LLP 1075.003.000.001 §2.4).
@@ -1165,6 +1174,12 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<crate::accessibility:
                     return;
                 }
                 p.advance(self.started.elapsed().as_secs_f64() * 1000.);
+                // Ticks summed for the frame come before an assistive act (#3125).
+                if self.wheel.pending() {
+                    let (wheel, now) = (&mut self.wheel, p.host().now());
+                    let counts = crate::wheel::preferences();
+                    p.person(now, |p| wheel.flush(p, counts));
+                }
                 access.event(
                     p,
                     window,
@@ -1241,6 +1256,24 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<crate::accessibility:
         // sample past the time it was asked for
         let now = p.host().now();
         let (x, y) = self.pointer;
+        // Ticks summed for the frame are the person's acts before this one
+        // (#3125): applied first, so the order of acts holds. A move inside
+        // the scroller they scroll leaves them for the frame.
+        if self.wheel.pending() {
+            let wheel = &mut self.wheel;
+            let counts = crate::wheel::preferences();
+            match &event {
+                WindowEvent::MouseWheel { .. } => {}
+                WindowEvent::CursorMoved { position, .. } => {
+                    let to = (
+                        position.x as f32 / self.scale as f32,
+                        position.y as f32 / self.scale as f32,
+                    );
+                    p.person(now, |p| wheel.moved(p, to, counts));
+                }
+                _ => p.person(now, |p| wheel.flush(p, counts)),
+            }
+        }
         // A button or a finger down when the focus went: each event the
         // person makes here asks Windows whether it is still down.
         if self.unheard
@@ -1416,9 +1449,12 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<crate::accessibility:
             WindowEvent::MouseWheel { delta, .. } => {
                 self.tooltip.clear();
                 self.clicks.clear();
-                // A wheel is the person's act
-                let scale = self.scale;
-                p.person(now, |p| crate::wheel::dispatch(p, (x, y), delta, scale));
+                // A wheel is the person's act, summed for the next frame
+                // (#3125) unless its ticks are heard one by one.
+                let tick = crate::wheel::Tick::of(delta, self.scale);
+                let wheel = &mut self.wheel;
+                let counts = crate::wheel::preferences();
+                p.person(now, |p| wheel.tick(p, (x, y), tick, counts));
             }
             WindowEvent::KeyboardInput {
                 event,
