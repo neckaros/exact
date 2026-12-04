@@ -155,6 +155,46 @@ class ClipNodesAndAtlasTest {
         localToReader.mapPoints(mapped)
         assertEquals(20f, mapped[0], 1e-2f)
         assertEquals(15f, mapped[1], 1e-2f)
+
+        // Scroll group closing inside an open ClipNodes must not overwrite root placements.
+        val origins2 = PaintedOrigins()
+        val rootSibling = RenderNode("root-sibling").apply { setPosition(0, 0, 10, 10) }
+        val inGroupHosted = RenderNode("in-group-hosted").apply { setPosition(0, 0, 10, 10) }
+        val groupNode = RenderNode("scroll-group")
+        val player2 = Player(emptyMap()).apply {
+            width = 100; height = 100
+            this.origins = origins2
+            density = { 1f }
+            group = { groupNode }
+            native = { id -> when (id) { 1 -> rootSibling; 2 -> inGroupHosted; else -> null } }
+        }
+        val page2 = RenderNode("page2").apply { setPosition(0, 0, 100, 100) }
+        val siblingOp = intArrayOf(28, 1, 0, f(4f), f(4f), f(10f), f(10f)) + IntArray(8) + intArrayOf(0)
+        val groupHostedOp = intArrayOf(28, 2, 0, f(20f), f(20f), f(10f), f(10f)) + IntArray(8) + intArrayOf(0)
+        val ops2 = matrixOp() +
+            siblingOp +
+            clipRRectOp(10f, 10f, 80f, 80f, 8f) +
+            intArrayOf(20, 1) +
+            matrixOp() +
+            groupHostedOp +
+            intArrayOf(21, 6)
+        origins2.record(null, listOf(PaintedOrigins.Placement(page2, 0f, 0f)))
+        player2.replay(page2.beginRecording(100, 100), IntBuffer.wrap(ops2), 0, ops2.size)
+        page2.endRecording()
+
+        val siblingPt = FloatArray(2)
+        val siblingMat = Matrix()
+        assertTrue("root sibling before ClipNodes must remain placed", origins2.transform(rootSibling, siblingMat))
+        siblingMat.mapPoints(siblingPt)
+        assertEquals(4f, siblingPt[0], 1e-2f)
+        assertEquals(4f, siblingPt[1], 1e-2f)
+
+        val groupPt = FloatArray(2)
+        val groupMat = Matrix()
+        assertTrue("hosted view inside scroll group inside ClipNodes must remain placed", origins2.transform(inGroupHosted, groupMat))
+        groupMat.mapPoints(groupPt)
+        assertEquals(20f, groupPt[0], 1e-2f)
+        assertEquals(20f, groupPt[1], 1e-2f)
     }
 
     @Test

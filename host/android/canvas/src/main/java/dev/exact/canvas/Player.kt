@@ -1412,7 +1412,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
                             children = og.parentChildren
                             var nestedFilter = false
                             for (k in filterBase until filters.size) if (filters[k].node != null) { nestedFilter = true; break }
-                            inRootPlacements = openGroups.size == groupBase && !nestedFilter
+                            inRootPlacements = openGroups.size == groupBase && !nestedFilter && clipNodes.depth() == clipNodeBase
                             c = og.outer
                             restoreMatrix()
                             shiftX = og.shiftX; shiftY = og.shiftY
