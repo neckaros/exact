@@ -8,12 +8,17 @@ use exact_kernel::{Kernel, NodeType, PropId, ViewId};
 use exact_raster::{
     Demand, PixelSize, Priority, RasterKey, RasterLease, Refusal, RequestId, RequestStatus,
     ViewKey, DELIVERY_CELLS, REVEAL_MAX_ENCODED_BYTES, REVEAL_MAX_OUTPUT_PIXELS,
-    REVEAL_MAX_PICTURES, REVEAL_MAX_SOURCE_PIXELS, REVEAL_WAIT_LIMIT_MS, SESSION_BYTES,
+    REVEAL_MAX_PICTURES, REVEAL_MAX_SOURCE_PIXELS, REVEAL_PENDING_JOBS, REVEAL_WAIT_LIMIT_MS,
+    SESSION_BYTES,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+// Only a picture the frame waits for takes a reveal place in the header queue, so the
+// queue refuses none of them.
+const _: () = assert!(REVEAL_MAX_PICTURES <= REVEAL_PENDING_JOBS);
 
 /// Discrete person inputs eligible to start or take over a D6 reveal wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +52,11 @@ pub(crate) struct RevealState {
     pub(crate) last_waited: usize,
     pub(crate) last_landed: usize,
     pub(crate) misses: Vec<(ViewId, String)>,
+    /// A test's allowance in place of [`REVEAL_WAIT_LIMIT_MS`]. One that waits for a
+    /// picture to land sets a limit only a hang reaches: whether a decode lands within
+    /// 4 ms depends on the machine's load.
+    #[cfg(test)]
+    pub(crate) wait_limit: Option<Duration>,
 }
 
 impl RevealState {
@@ -82,7 +92,10 @@ impl RevealState {
         if let Some(end) = self.frame_allowance_end {
             return end;
         }
-        let max_wait = now + Duration::from_millis(REVEAL_WAIT_LIMIT_MS);
+        let limit = Duration::from_millis(REVEAL_WAIT_LIMIT_MS);
+        #[cfg(test)]
+        let limit = self.wait_limit.unwrap_or(limit);
+        let max_wait = now + limit;
         let end = match self.frame_deadline {
             Some(deadline) => max_wait.min(deadline),
             None => max_wait,
@@ -312,8 +325,14 @@ impl Images {
 
             let view_scale = view.scale;
             let ord = order::pack(Priority::Visible, pic.rank);
+            // A picture whose box depends on its natural size is waited for only once its
+            // header is read (LLP 1145 D6, "Which pictures"). Until then its header read
+            // is ordinary work, with no reveal place and no reveal priority.
+            let reveal_header = !pic.depends_on_natural_size;
             let source_owner = if let Some(existing) = view.source_id.clone() {
-                let _ = self.backend.promote_reveal(&existing, None);
+                if reveal_header {
+                    let _ = self.backend.promote_reveal(&existing, None);
+                }
                 existing
             } else {
                 match self.backend.source_ranked_with_reveal(
@@ -322,7 +341,7 @@ impl Images {
                     &self.assets,
                     false,
                     ord,
-                    true,
+                    reveal_header,
                 ) {
                     Ok(owner) => {
                         if let Some(v) = self.views.get_mut(&pic.id) {

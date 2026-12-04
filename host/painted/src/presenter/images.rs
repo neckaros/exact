@@ -36,6 +36,12 @@ impl<D: DataSource> Presenter<D> {
         }
     }
 
+    /// The images, for a test to set up.
+    #[cfg(test)]
+    pub(crate) fn images_mut(&mut self) -> &mut Images {
+        &mut self.images
+    }
+
     /// A landed picture needs the next display tick, without waiting for a
     /// window-system redraw. Painting consumes this demand.
     pub fn pictures_need_paint(&self) -> bool {
