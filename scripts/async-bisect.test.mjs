@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { bisectAffected, bisectFailures, holds, newFailures, probeOutcomes } from './async-bisect.mjs';
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -104,73 +104,89 @@ test('a Windows drive on another host is unavailable, never a native build or a 
   } finally { closeSync(fd); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('lane edits are restored after success, an error and a child killed before its cleanup', async () => {
+/** Runs `body` in a new repository. `seed` commits the lane's four paths and `unrelated`. A killed command or lane
+ * leaves git only its edits, so `edit` makes them in this process: a staged edit, a staged deletion and two unstaged
+ * edits. Each process a test starts is one more for a busy machine to schedule, so these tests start no child to kill,
+ * and their commits start no `git maintenance`. */
+async function laneRepository(body) {
   const root = mkdtempSync(join(tmpdir(), 'exact-lane-edits-'));
   const paths = ['game/app/shells.lock', 'apps/caltrain/app.contract', 'apps/realworld/app.contract', 'apps/realworld/app.ts'];
   const git = (...args) => {
     const r = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(r.stderr);
-    return r.stdout.trim();
+    return r.stdout.trimEnd();
   };
   const write = (path, value) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), value); };
-  try {
-    git('init', '-q');
+  const read = path => readFileSync(join(root, path), 'utf8');
+  const commit = (...args) => git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'maintenance.auto=false', 'commit', ...args);
+  const seed = () => {
     for (const path of [...paths, 'unrelated']) write(path, 'original');
     git('add', '.');
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture');
-    const tip = git('rev-parse', 'HEAD');
-    for (const outcome of ['success', 'error', 'killed']) {
-      const run = withLaneEdits(root, async () => {
-        for (const path of paths) write(path, 'lane');
-        git('add', paths[0]);
-        if (outcome === 'error') throw new Error('check failed');
-        if (outcome === 'killed') {
-          const child = spawnSync(process.execPath, ['-e', `
-            const fs = require('node:fs');
-            fs.writeFileSync('apps/caltrain/app.contract', 'child edit');
-            process.on('exit', () => fs.writeFileSync('exit-cleanup', 'ran'));
-            process.kill(process.pid, 'SIGKILL');
-          `], { cwd: root });
-          expect(child.error).toBeUndefined();
-          expect(process.platform === 'win32' ? child.status : child.signal).toBe(process.platform === 'win32' ? 1 : 'SIGKILL');
-          expect(readFileSync(join(root, paths[1]), 'utf8')).toBe('child edit');
-          expect(existsSync(join(root, 'exit-cleanup'))).toBe(false);
-        }
-      });
-      if (outcome === 'error') await expect(run).rejects.toThrow('check failed');
-      else await run;
-      expect(git('status', '--porcelain')).toBe('');
-      checkout(tip, root);
-      for (const path of paths) expect(readFileSync(join(root, path), 'utf8')).toBe('original');
-    }
-    write(paths[0], 'preexisting');
-    let called = false;
-    await expect(withLaneEdits(root, () => { called = true; })).rejects.toThrow('has tracked edits');
-    expect(called).toBe(false);
-    expect(readFileSync(join(root, paths[0]), 'utf8')).toBe('preexisting');
-    git('restore', '--', paths[0]);
-    const killed = spawnSync(process.execPath, ['-e', `
-      const fs = require('node:fs');
-      for (const path of ${JSON.stringify(paths)}) fs.writeFileSync(path, 'interrupted lane');
-      require('node:child_process').execFileSync('git', ['add', ${JSON.stringify(paths[0])}]);
-      process.on('exit', () => fs.writeFileSync('exit-cleanup', 'ran'));
-      process.kill(process.pid, 'SIGKILL');
-    `], { cwd: root });
-    expect(killed.error).toBeUndefined();
-    expect(process.platform === 'win32' ? killed.status : killed.signal).toBe(process.platform === 'win32' ? 1 : 'SIGKILL');
-    for (const path of paths) expect(readFileSync(join(root, path), 'utf8')).toBe('interrupted lane');
-    expect(existsSync(join(root, 'exit-cleanup'))).toBe(false);
-    checkout(tip, root);
-    expect(git('status', '--porcelain')).toBe('');
-    for (const path of paths) expect(readFileSync(join(root, path), 'utf8')).toBe('original');
-    await withLaneEdits(root, () => { write(paths[0], 'lane'); write('unrelated', 'keep'); });
-    write(paths[0], 'interrupted lane');
-    git('add', paths[0], 'unrelated');
-    expect(() => checkout(tip, root)).toThrow('has tracked edits');
-    expect(readFileSync(join(root, paths[0]), 'utf8')).toBe('original');
-    expect(readFileSync(join(root, 'unrelated'), 'utf8')).toBe('keep');
+    commit('-qm', 'fixture');
+  };
+  const edit = () => {
+    for (const path of paths) write(path, 'edited');
+    rmSync(join(root, paths[2]));
+    git('add', paths[0], paths[2]);
+  };
+  try {
+    git('init', '-q');
+    await body({ root, paths, git, write, read, commit, seed, edit });
   } finally { rmSync(root, { recursive: true, force: true }); }
-}, 30000);
+}
+
+test("a check restores the lane's edits when it returns or throws, and refuses to start over a tracked edit", () => laneRepository(async ({ root, paths, git, write, read, commit, seed, edit }) => {
+  // A worktree with no commit, as `git worktree add --orphan` makes, has nothing to restore to.
+  await withLaneEdits(root, () => {});
+  seed();
+
+  // A check throws with its commands' edits in place, as when one was killed before its cleanup. It edits after an
+  // `await`, as the lane's check does: a restore that did not wait for the check would come before the edits.
+  await expect(withLaneEdits(root, async () => { await null; edit(); throw new Error('check failed'); })).rejects.toThrow('check failed');
+  expect(git('status', '--porcelain')).toBe('');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'original']);
+
+  // A check refuses to start over a tracked edit, and leaves it.
+  write(paths[0], 'preexisting');
+  let called = false;
+  await expect(withLaneEdits(root, () => { called = true; })).rejects.toThrow('has tracked edits');
+  expect(called).toBe(false);
+  expect(read(paths[0])).toBe('preexisting');
+  write(paths[0], 'original');
+
+  // A commit can lack a lane path, as this one does the last. A check that returns leaves that path untracked and
+  // restores the lane's tracked paths and nothing else.
+  rmSync(join(root, paths[3]));
+  commit('-qam', 'without the last lane path');
+  await withLaneEdits(root, () => { edit(); write('unrelated', 'edited'); });
+  expect(git('status', '--porcelain', '--untracked-files=no')).toBe(' M unrelated');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'edited']);
+  expect(read('unrelated')).toBe('edited');
+}), 30000);
+
+test('a checkout restores what a killed lane left, and refuses to switch over any other tracked edit', () => laneRepository(async ({ root, paths, git, write, read, seed, edit }) => {
+  seed();
+  // The lane names a commit by its hash, and its first checkout finds a clean worktree on a branch.
+  const tip = git('rev-parse', 'HEAD');
+  checkout(tip, root);
+
+  // The lane was killed inside a check, so the next checkout is the first to restore. One edit is hidden from
+  // `git status`: the restore takes each lane path, whatever git believes of it.
+  edit();
+  git('update-index', '--assume-unchanged', paths[1]);
+  checkout(tip, root);
+  expect(git('status', '--porcelain', '--branch')).toBe('## HEAD (no branch)');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'original']);
+
+  // A checkout restores the lane's paths, then refuses to switch over another tracked edit, staged here.
+  write(paths[0], 'edited');
+  write('unrelated', 'edited');
+  git('add', paths[0], 'unrelated');
+  expect(() => checkout(tip, root)).toThrow('has tracked edits');
+  expect(git('status', '--porcelain')).toBe('M  unrelated');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'original']);
+  expect(read('unrelated')).toBe('edited');
+}), 30000);
 
 test('a preexisting failure repaired in the range is attributed to its new introduction', async () => {
   const result = await bisectFailures(['base', 'pass', 'tip'], ['x'], async sha => ({ x: sha === 'pass' ? 'pass' : 'fail' }));

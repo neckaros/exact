@@ -51,8 +51,16 @@ export function checkout(sha, root = WT) {
 }
 
 function restoreLaneEdits(root) {
-  const paths = git(['ls-files', '-z', '--', 'game/app/shells.lock', 'apps/caltrain/app.contract',
-    'apps/realworld/app.contract', 'apps/realworld/app.ts'], root).split('\0').filter(Boolean);
+  const lane = ['game/app/shells.lock', 'apps/caltrain/app.contract', 'apps/realworld/app.contract', 'apps/realworld/app.ts'];
+  // `git restore` refuses a path that neither HEAD nor the index holds, so the lane's paths are listed first.
+  // `--with-tree` lists a path whose deletion is staged, which the index no longer names.
+  let paths;
+  try { paths = git(['ls-files', '-z', '--with-tree=HEAD', '--', ...lane], root).split('\0').filter(Boolean); }
+  catch (error) {
+    // The listing needs a commit. A worktree without one (`git worktree add --orphan`) has nothing to restore to.
+    if (spawnSync('git', ['rev-parse', '-q', '--verify', 'HEAD'], { cwd: root }).status !== 1) throw error;
+    return;
+  }
   if (paths.length) git(['restore', '--source=HEAD', '--staged', '--worktree', '--', ...paths], root);
 }
 
