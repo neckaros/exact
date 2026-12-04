@@ -2,7 +2,7 @@
 //! delivery, bounded 4 ms discrete-input waits for `decoding="sync"`, shared
 //! per-frame allowance, caps/exclusions, and expired reveal slot release.
 use super::*;
-use crate::image::reveal::{RevealCause, RevealState};
+use crate::image::reveal::RevealCause;
 use crate::image::workers::Workers;
 use crate::presenter::PainterChoice;
 use crate::Presenter;
@@ -422,14 +422,10 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
     let png = encoded_png(16, 16);
     let backend = Backend::for_workers_local(&workers);
     let mut images = Images::make(assets_from(move |_| png.clone()), backend.clone());
-    // A frame's allowance is 4 ms from when it is armed. Nothing lands for these
-    // reveals, so they get the shortest there is and each wait ends at once.
-    let now = Instant::now();
-    assert_eq!(
-        RevealState::default().arm_allowance(now),
-        now + Duration::from_millis(REVEAL_WAIT_LIMIT_MS)
-    );
-    images.reveal.wait_limit = Some(Duration::from_nanos(1));
+    // Nothing lands for these reveals. Their clock stands still until a wait would
+    // block, which moves it to that wait's deadline.
+    let start = Instant::now();
+    images.reveal.clock = Some(start);
     images.frame_submitted(); // past first frame
     let walk = crate::paint::reveal_walk::RevealWalk {
         pictures: pic_walk,
@@ -462,8 +458,11 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
     );
     assert_eq!(reveal(&mut images), unread);
 
-    // That wait spent the frame's allowance: a second reveal before the frame is
-    // submitted waits for nothing. Nor does one in a frame whose deadline has passed.
+    // That wait ran to the end of the frame's allowance, 4 ms from its start, and spent
+    // it: a second reveal before the frame is submitted waits for nothing. Nor does one
+    // in a frame whose deadline has come.
+    let allowance_end = start + Duration::from_millis(REVEAL_WAIT_LIMIT_MS);
+    assert_eq!(images.reveal.clock, Some(allowance_end));
     let spent: Vec<_> = walk
         .pictures
         .iter()
@@ -471,7 +470,7 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
         .collect();
     assert_eq!(reveal(&mut images), spent);
     images.frame_submitted();
-    images.set_frame_deadline(Some(Instant::now()));
+    images.set_frame_deadline(Some(allowance_end));
     assert_eq!(reveal(&mut images), spent);
 
     // Headers read: they say which pictures are never waited for.
@@ -517,7 +516,7 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
     // unread.
     let png = encoded_png(16, 16);
     let mut images = Images::make(assets_from(move |_| png.clone()), backend.clone());
-    images.reveal.wait_limit = Some(Duration::from_nanos(1));
+    images.reveal.clock = Some(start);
     images.frame_submitted();
     assert_eq!(reveal(&mut images), unread);
     let second: Vec<_> = (0..REVEAL_PENDING_JOBS)
