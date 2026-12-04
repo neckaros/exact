@@ -7,36 +7,31 @@ import android.graphics.RectF
 import android.graphics.RenderNode
 
 /**
- * Stack of [RenderNode] outline clips for integer-aligned circular rounded-rectangle
- * clips (opcode 4).
+ * Stack of [RenderNode] outline clips for exact integer-aligned circular
+ * rounded-rectangle clips (opcode 4) in root replay.
  *
  * Clipping via `RenderNode.setOutline` + `setClipToOutline(true)` expresses the
- * clip as a node outline rather than `Canvas.clipPath`. Each clip allocates a
- * fresh [RenderNode] so retained display lists (rows, layers, slots, backdrops)
- * never alias a re-recorded node.
+ * clip as a node outline rather than `Canvas.clipPath`. Each node is positioned
+ * at `(0, 0, r, b)` with its outline at `(l, t, r, b)` so inner recording keeps
+ * the outer coordinate space without shifting `shiftX`/`shiftY` or rebasing
+ * descendant transforms. Each clip allocates a fresh [RenderNode] so retained
+ * display lists never alias a re-recorded node.
  */
 internal class ClipNodes {
     internal class Open(
         val depth: Int,
         val node: RenderNode,
         val outer: Canvas,
-        val outerShiftX: Float,
-        val outerShiftY: Float,
         var parentPlacements: ArrayList<PaintedOrigins.Placement>?,
     )
 
     private val stack = ArrayList<Open>(4)
     private val outline = Outline()
     private val vals = FloatArray(9)
-    private val nextMatrix = Matrix()
 
     var activeCanvas: Canvas? = null
         private set
     var activeNode: RenderNode? = null
-        private set
-    var activeShiftX = 0f
-        private set
-    var activeShiftY = 0f
         private set
 
     fun depth(): Int = stack.size
@@ -45,8 +40,6 @@ internal class ClipNodes {
 
     fun isTop(matrixDepth: Int): Boolean =
         stack.isNotEmpty() && stack[stack.size - 1].depth == matrixDepth
-
-    fun activeMatrix(): Matrix = nextMatrix
 
     fun setParentPlacements(p: ArrayList<PaintedOrigins.Placement>?) {
         stack[stack.size - 1].parentPlacements = p
@@ -58,8 +51,6 @@ internal class ClipNodes {
         rect: RectF,
         rx: Float,
         ry: Float,
-        shiftX: Float,
-        shiftY: Float,
         matrixDepth: Int,
         parentPlacements: ArrayList<PaintedOrigins.Placement>?,
     ): Boolean {
@@ -70,12 +61,9 @@ internal class ClipNodes {
         if (kx != 0f || ky != 0f || vals[6] != 0f || vals[7] != 0f || vals[8] != 1f || sx <= 0f || sy <= 0f) {
             return false
         }
-        if (sx != sy) return false
-        val radX = rx.toDouble() * sx
-        val radY = ry.toDouble() * sy
-        if (radX <= 0.0 || Math.abs(radX - radY) > 0.01) return false
-        if (Math.abs(shiftX) > MAX_CLIP_COORD || Math.abs(shiftY) > MAX_CLIP_COORD) return false
-        if (Math.abs(vals[2]) > MAX_CLIP_COORD || Math.abs(vals[5]) > MAX_CLIP_COORD) return false
+        if (sx != sy || rx != ry) return false
+        val rad = rx.toDouble() * sx
+        if (rad <= 0.0 || !rad.isFinite()) return false
         val fl = rect.left.toDouble() * sx + vals[2]
         val ft = rect.top.toDouble() * sy + vals[5]
         val fr = rect.right.toDouble() * sx + vals[2]
@@ -84,29 +72,23 @@ internal class ClipNodes {
         val tL = Math.round(ft)
         val rL = Math.round(fr)
         val bL = Math.round(fb)
-        val wL = rL - lL
-        val hL = bL - tL
-        if (wL <= 0L || hL <= 0L || wL > MAX_CLIP_DIM || hL > MAX_CLIP_DIM) return false
-        if (lL < -MAX_CLIP_COORD || lL > MAX_CLIP_COORD || tL < -MAX_CLIP_COORD || tL > MAX_CLIP_COORD) return false
-        // Preserve subpixel clip edges by falling back to Canvas.clipPath when bounds are fractional.
-        if (Math.abs(fl - lL) > 0.02 || Math.abs(ft - tL) > 0.02 || Math.abs(fr - rL) > 0.02 || Math.abs(fb - bL) > 0.02) {
+        if (fl != lL.toDouble() || ft != tL.toDouble() || fr != rL.toDouble() || fb != bL.toDouble()) {
+            return false
+        }
+        if (lL < 0L || tL < 0L || rL <= lL || bL <= tL || rL > MAX_CLIP_DIM || bL > MAX_CLIP_DIM) {
             return false
         }
         val l = lL.toInt(); val t = tL.toInt(); val r = rL.toInt(); val b = bL.toInt()
-        val w = wL.toInt(); val h = hL.toInt()
         val node = RenderNode("exact clip")
-        node.setPosition(l, t, r, b)
-        outline.setRoundRect(0, 0, w, h, radX.toFloat())
+        node.setPosition(0, 0, r, b)
+        outline.setRoundRect(l, t, r, b, rad.toFloat())
         node.setOutline(outline)
         node.setClipToOutline(true)
-        val inner = node.beginRecording(w, h)
-        nextMatrix.set(current)
-        nextMatrix.postTranslate(-l.toFloat(), -t.toFloat())
-        stack.add(Open(matrixDepth, node, outer, shiftX, shiftY, parentPlacements))
+        val inner = node.beginRecording(r, b)
+        inner.setMatrix(current)
+        stack.add(Open(matrixDepth, node, outer, parentPlacements))
         activeCanvas = inner
         activeNode = node
-        activeShiftX = shiftX + l.toFloat()
-        activeShiftY = shiftY + t.toFloat()
         return true
     }
 
@@ -132,6 +114,5 @@ internal class ClipNodes {
 
     private companion object {
         private const val MAX_CLIP_DIM = 16384L
-        private const val MAX_CLIP_COORD = 1_000_000L
     }
 }

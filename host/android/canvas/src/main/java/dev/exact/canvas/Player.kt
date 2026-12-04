@@ -10,56 +10,6 @@ import android.graphics.fonts.Font
 import java.nio.IntBuffer
 
 /**
- * Whether a stroked polyline is drawn as lines and discs ([Player.strokePolyline]): where HWUI rasterizes paths on the
- * CPU (PowerVR's Vulkan: no multisampled path rendering). Elsewhere it stays a path, which the GPU strokes for less
- * CPU than the lines take (Mali, crypto's fling: lines 22 MB less and 10% more CPU). poly=1|0 to compare.
- */
-/** Small paths kept as pictures ([Player.icon]): a symbol's fill or stroke, the same in every row, drawn from a bitmap
- * as Android draws a vector drawable. On PowerVR HWUI has no GPU path for them: each was stroked and filled into a mask
- * on RenderThread and its workers, for every row that came (easy on a Pixel 10 Pro XL at 12k dp/s: 30 ms/s of hwuiTask
- * the Views app does not have). On Mali the first frame's path atlas compiles the driver's shaders (~8 ms on a
- * Pixel 9a). icons=0|1 to compare. */
-internal object Icons {
-    @JvmField var on = true
-    const val MAX = 160
-    const val CAP = 256
-    data class Key(val a: Long, val b: Long, val n: Int)
-    class Entry(val bmp: Bitmap, val dx: Float, val dy: Float)
-    val map = java.util.concurrent.ConcurrentHashMap<Key, Entry>()
-}
-
-internal object Polylines {
-    @JvmField var mesh = true
-    @JvmField var on = try {
-        Class.forName("android.os.SystemProperties").getMethod("get", String::class.java).invoke(null, "ro.hardware.vulkan") == "powervr"
-    } catch (e: Exception) { false }
-}
-
-/** Picture [id] (announced by IMAGE_DEF, [w]×[h]) as a bitmap: with [hwbuf], straight into a GPU buffer wrapped as a
- * hardware bitmap (as an image loader's decode-to-hardware bitmap is: no heap copy, no upload on the RenderThread). */
-internal fun makePicture(id: Int, w: Int, h: Int, hwbuf: Boolean): Bitmap {
-    if (hwbuf) {
-        // The picture was decoded into a GPU buffer: wrap that one (no copy at all).
-        val own = try { Native.imageBuffer(id) } catch (e: UnsatisfiedLinkError) { null }
-        if (own != null) {
-            val bmp = Bitmap.wrapHardwareBuffer(own, android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
-            own.close()
-            if (bmp != null) return bmp
-        }
-        val hb = android.hardware.HardwareBuffer.create(w, h, android.hardware.HardwareBuffer.RGBA_8888, 1,
-            android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or android.hardware.HardwareBuffer.USAGE_CPU_WRITE_OFTEN)
-        val ok = try { Native.copyImageToBuffer(id, hb) } catch (e: UnsatisfiedLinkError) { false }
-        val bmp = if (ok) Bitmap.wrapHardwareBuffer(hb, android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)) else null
-        hb.close()
-        if (bmp != null) return bmp
-    }
-    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    Native.copyImage(id, bmp)
-    bmp.prepareToDraw()
-    return bmp
-}
-
-/**
  * Replays an op stream (exact2's host/painted/src/canvas.rs) onto a Canvas. Its scratch objects are its own: one
  * Player a thread. [image] and [row] resolve ids; [group] gives a scroller's node (main thread only).
  */
@@ -121,7 +71,6 @@ internal class Player(private val fonts: Map<Int, Font>) {
     }
     private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val ringStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val src = RectF()
     private val dstRect = RectF()
     private val matrix = Matrix()
@@ -968,17 +917,13 @@ internal class Player(private val fonts: Map<Int, Font>) {
         return square
     }
 
-    private fun uniformInner(): Boolean {
-        for (k in 2 until 8 step 2) if (innerRadii[k] != innerRadii[0] || innerRadii[k + 1] != innerRadii[1]) return false
-        return true
-    }
-
     internal var allowAtlas = true
+    internal var hasOuterClip = false
     private val rrectAtlas = RRectAtlas()
     private val clipNodes = ClipNodes()
     private val identityMatrix = Matrix()
 
-    /** A border ring: square, as up to four rects; uniform rounded, as a stroked round rect (analytic in HWUI); else double round rect. */
+    /** A border ring: square, as up to four rects; else double round rect. */
     private fun ring(canvas: Canvas, b: IntBuffer, i: Int) {
         val color = b.get(i + 1)
         fill.color = color
@@ -997,8 +942,6 @@ internal class Player(private val fonts: Map<Int, Font>) {
             strip.set(rect.left, inner.bottom, rect.right, rect.bottom); if (strip.height() > 0f) canvas.drawRect(strip, fill)
             strip.set(rect.left, inner.top, inner.left, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
             strip.set(inner.right, inner.top, rect.right, inner.bottom); if (strip.width() > 0f) canvas.drawRect(strip, fill)
-        } else if (uniform() && uniformInner()) {
-            drawUniformRing(canvas, current, values, rect, radii[0], radii[1], inner, innerRadii[0], innerRadii[1], color, strip, ringStroke, fill)
         } else {
             canvas.drawDoubleRoundRect(rect, radii, inner, innerRadii, fill)
         }
@@ -1019,6 +962,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
         val savedShiftX = shiftX; val savedShiftY = shiftY
         val filterBase = filters.size
         val groupBase = openGroups.size
+        val clipNodeBase = clipNodes.depth()
         var canvasClipDepth = 0; val unwind = ArrayList<Int>(4)
         // Each recording starts locally; stream matrices supply the device coordinates.
         current.reset(); canvas.setMatrix(current)
@@ -1043,7 +987,6 @@ internal class Player(private val fonts: Map<Int, Font>) {
             } else null
             list.add(PaintedOrigins.Placement(child, x, y, clip, kept, matrix))
         }
-        val clipNodeBase = clipNodes.depth()
         fun closeFilter() {
             val filter = filters.last()
             if (filter.node != null && origins != null) {
@@ -1060,11 +1003,9 @@ internal class Player(private val fonts: Map<Int, Font>) {
             val top = clipNodes.pop(identityMatrix)
             if (origins != null) {
                 origins.record(top.node, children ?: emptyList())
-                children = top.parentPlacements; inRootPlacements = openGroups.isEmpty() && clipNodes.depth() == clipNodeBase
+                children = top.parentPlacements; inRootPlacements = openGroups.size == groupBase && clipNodes.depth() == clipNodeBase
             }
-            c = top.outer; shiftX = top.outerShiftX; shiftY = top.outerShiftY
-            restoreMatrix()
-            c.setMatrix(current)
+            c = top.outer; restoreMatrix(); c.setMatrix(current)
         }
         var atlasIdentity = false
         var matrixDirty = false
@@ -1157,11 +1098,11 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 2 -> {
                     val color = b.get(i + 1)
                     val square = readRRect(b, i + 2)
-                    if (allowAtlas && !inGroup && into == null && !square && shader == null && tint == 1f && memo == null && uniform() && radii[0] > 0f && radii[1] > 0f) {
+                    if (allowAtlas && !inGroup && openGroups.isEmpty() && into == null && !square && shader == null && tint == 1f && memo == null && uniform() && radii[0] > 0f && radii[1] > 0f) {
                         val consumed = rrectAtlas.tryDrawOp(
                             c, b, i, n, color, rect, radii, current, values,
                             shiftX, shiftY, identityMatrix, atlasIdentity, valuesValid,
-                            allowFuse = canvasClipDepth == 0 && clipNodes.depth() == 0,
+                            allowFuse = canvasClipDepth == 0 && clipNodes.depth() == 0 && !hasOuterClip,
                         )
                         if (consumed > 0) {
                             atlasIdentity = true
@@ -1197,20 +1138,17 @@ internal class Player(private val fonts: Map<Int, Font>) {
                         saved.hasCanvasClip = true; canvasClipDepth++
                         c.save()
                         c.clipRect(rect)
-                    } else if (openGroups.isEmpty() && filters.isEmpty() && !inGroup &&
+                    } else if (into == null && openGroups.isEmpty() && filters.isEmpty() && !inGroup &&
                         uniform() && radii[0] > 0f &&
-                        clipNodes.tryPush(c, current, rect, radii[0], radii[1], shiftX, shiftY, matrixDepth, children)
+                        clipNodes.tryPush(c, current, rect, radii[0], radii[1], matrixDepth, children)
                     ) {
                         val clipNode = clipNodes.activeNode!!
                         if (origins != null) {
                             placed(clipNode, 0f, 0f)
                             clipNodes.setParentPlacements(children); children = null; inRootPlacements = false
                         }
-                        unwind.add(3)
-                        c = clipNodes.activeCanvas!!
-                        shiftX = clipNodes.activeShiftX; shiftY = clipNodes.activeShiftY
+                        unwind.add(3); c = clipNodes.activeCanvas!!
                         valuesValid = false; atlasIdentity = false; matrixDirty = false
-                        current.set(clipNodes.activeMatrix()); c.setMatrix(current)
                     } else {
                         saved.hasCanvasClip = true; canvasClipDepth++
                         c.save()
@@ -1512,42 +1450,21 @@ internal class Player(private val fonts: Map<Int, Font>) {
         }
         origins?.record(into, placements ?: emptyList())
         } finally {
-            while (unwind.isNotEmpty()) {
-                when (unwind.removeAt(unwind.lastIndex)) {
-                    1 -> if (openGroups.size > groupBase) {
-                        val og = openGroups.removeAt(openGroups.lastIndex)
-                        if (!og.reused) {
-                            og.node.endRecording()
-                            c = og.outer
-                            restoreMatrix()
-                            shiftX = og.shiftX; shiftY = og.shiftY
-                        }
-                    }
-                    2 -> if (filters.size > filterBase) {
-                        filters.last().parentPlacements = null
-                        c = filterClose(c)
-                    }
-                    3 -> if (clipNodes.depth() > clipNodeBase) clipNodes.abortTo(clipNodes.depth() - 1)
+            while (unwind.isNotEmpty()) when (unwind.removeAt(unwind.lastIndex)) {
+                1 -> if (openGroups.size > groupBase) {
+                    val og = openGroups.removeAt(openGroups.lastIndex)
+                    if (!og.reused) { og.node.endRecording(); c = og.outer; restoreMatrix(); shiftX = og.shiftX; shiftY = og.shiftY }
                 }
+                2 -> if (filters.size > filterBase) { filters.last().parentPlacements = null; c = filterClose(c) }
+                3 -> if (clipNodes.depth() > clipNodeBase) clipNodes.abortTo(clipNodes.depth() - 1)
             }
-            while (filters.size > filterBase) {
-                filters.last().parentPlacements = null
-                c = filterClose(c)
-            }
+            while (filters.size > filterBase) { filters.last().parentPlacements = null; c = filterClose(c) }
             while (openGroups.size > groupBase) {
                 val og = openGroups.removeAt(openGroups.lastIndex)
-                if (!og.reused) {
-                    og.node.endRecording()
-                    c = og.outer
-                    restoreMatrix()
-                    shiftX = og.shiftX; shiftY = og.shiftY
-                }
+                if (!og.reused) { og.node.endRecording(); c = og.outer; restoreMatrix(); shiftX = og.shiftX; shiftY = og.shiftY }
             }
-            clipNodes.abortTo(clipNodeBase)
-            shiftX = savedShiftX; shiftY = savedShiftY
-            canvas.restoreToCount(base)
-            matrixDepth = matrixBase
-            layerFallback = prevFallback
+            clipNodes.abortTo(clipNodeBase); shiftX = savedShiftX; shiftY = savedShiftY
+            canvas.restoreToCount(base); matrixDepth = matrixBase; layerFallback = prevFallback
         }
     }
 

@@ -12,11 +12,10 @@ import java.nio.IntBuffer
  * Per-player sprite atlas for small uniform rounded rectangles (and opaque
  * bordered rounded rectangles emitted as outer + inner fills).
  *
- * Each distinct small shape is rasterized once into a `512x512` bitmap with
- * 1px transparent padding and drawn via `Canvas.drawBitmap` with bilinear
- * filtering. When the atlas is full, draws fall back to direct `Canvas` ops
- * rather than reallocating. Used only on the UI-thread main player so no
- * background worker mutates the bitmap while RenderThread uploads it.
+ * Accepts only exact integer device bounds and exact quarter-pixel radii /
+ * inner bounds so the 1:1 blit matches direct vector rasterization without
+ * snapping error. Used only on root UI-thread replay so no background worker
+ * mutates the bitmap while RenderThread uploads it.
  */
 internal class RRectAtlas {
     private var bitmap: Bitmap? = null
@@ -84,13 +83,14 @@ internal class RRectAtlas {
         val wPx = Math.round(wDev)
         val hPx = Math.round(hDev)
         if (wPx < MIN_TILE || hPx < MIN_TILE || wPx > MAX_TILE || hPx > MAX_TILE) return 0
-        if (Math.abs(wDev - wPx) > 0.02f || Math.abs(hDev - hPx) > 0.02f) return 0
+        if (wDev != wPx.toFloat() || hDev != hPx.toFloat()) return 0
         val x0 = rect.left * sx + tx
         val y0 = rect.top * sy + ty
         val xPx = Math.round(x0)
         val yPx = Math.round(y0)
-        // Require integer device placement so the 1:1 atlas blit matches direct vector coverage.
-        if (Math.abs(x0 - xPx) > 0.02f || Math.abs(y0 - yPx) > 0.02f) return 0
+        // Require exact integer device bounds on both near and far edges.
+        if (x0 != xPx.toFloat() || y0 != yPx.toFloat()) return 0
+        if (rect.right * sx + tx != (xPx + wPx).toFloat() || rect.bottom * sy + ty != (yPx + hPx).toFloat()) return 0
         val rxDev = radii[0] * sx
         val ryDev = radii[1] * sy
 
@@ -101,7 +101,8 @@ internal class RRectAtlas {
         if (allowFuse && i + 28 <= n && b.get(i + 14) == 2) {
             val ix = Float.fromBits(b.get(i + 16)); val iy = Float.fromBits(b.get(i + 17))
             val iw = Float.fromBits(b.get(i + 18)); val ih = Float.fromBits(b.get(i + 19))
-            if (iw > 0f && ih > 0f && ix >= rect.left && iy >= rect.top && ix + iw <= rect.right && iy + ih <= rect.bottom) {
+            val ir = ix + iw; val ib = iy + ih
+            if (iw > 0f && ih > 0f && ir > ix && ib > iy && ix >= rect.left && iy >= rect.top && ir <= rect.right && ib <= rect.bottom) {
                 var iUniform = true
                 val r0 = Float.fromBits(b.get(i + 20)); val r1 = Float.fromBits(b.get(i + 21))
                 for (k in 2 until 8 step 2) {
@@ -111,14 +112,24 @@ internal class RRectAtlas {
                     }
                 }
                 if (iUniform) {
-                    hasInner = true
-                    innerColor = b.get(i + 15)
-                    innerDx = (ix - rect.left) * sx
-                    innerDy = (iy - rect.top) * sy
-                    innerW = iw * sx
-                    innerH = ih * sy
-                    innerRx = r0 * sx
-                    innerRy = r1 * sy
+                    val idx = (ix - rect.left) * sx
+                    val idy = (iy - rect.top) * sy
+                    val iwDev = iw * sx
+                    val ihDev = ih * sy
+                    val iDxQ = Math.round(idx * 4f); val iDyQ = Math.round(idy * 4f)
+                    val iWQ = Math.round(iwDev * 4f); val iHQ = Math.round(ihDev * 4f)
+                    val exactInner = iWQ > 0 && iHQ > 0 &&
+                        ix * sx + tx == xPx + iDxQ * 0.25f &&
+                        iy * sy + ty == yPx + iDyQ * 0.25f &&
+                        ir * sx + tx == xPx + (iDxQ + iWQ) * 0.25f &&
+                        ib * sy + ty == yPx + (iDyQ + iHQ) * 0.25f
+                    if (exactInner) {
+                        hasInner = true
+                        innerColor = b.get(i + 15)
+                        innerDx = idx; innerDy = idy
+                        innerW = iwDev; innerH = ihDev
+                        innerRx = r0 * sx; innerRy = r1 * sy
+                    }
                 }
             }
         }
@@ -155,14 +166,14 @@ internal class RRectAtlas {
         val wPx = Math.round(wDev)
         val hPx = Math.round(hDev)
         if (wPx < MIN_TILE || hPx < MIN_TILE || wPx > MAX_TILE || hPx > MAX_TILE) return false
-        if (Math.abs(wDev - wPx) > 0.02f || Math.abs(hDev - hPx) > 0.02f) return false
+        if (wDev != wPx.toFloat() || hDev != hPx.toFloat()) return false
         val xPx = Math.round(x0)
         val yPx = Math.round(y0)
-        if (Math.abs(x0 - xPx) > 0.02f || Math.abs(y0 - yPx) > 0.02f) return false
+        if (x0 != xPx.toFloat() || y0 != yPx.toFloat()) return false
 
         val rxQ = Math.round(rxDev * 4f)
         val ryQ = Math.round(ryDev * 4f)
-        if (Math.abs(rxDev - rxQ * 0.25f) > 0.02f || Math.abs(ryDev - ryQ * 0.25f) > 0.02f) return false
+        if (rxDev != rxQ * 0.25f || ryDev != ryQ * 0.25f) return false
         val iDxQ = if (hasInner) Math.round(innerDx * 4f) else 0
         val iDyQ = if (hasInner) Math.round(innerDy * 4f) else 0
         val iWQ = if (hasInner) Math.round(innerW * 4f) else 0
@@ -171,12 +182,12 @@ internal class RRectAtlas {
         val iRyQ = if (hasInner) Math.round(innerRy * 4f) else 0
         if (hasInner) {
             if (iWQ <= 0 || iHQ <= 0 ||
-                Math.abs(innerDx - iDxQ * 0.25f) > 0.02f ||
-                Math.abs(innerDy - iDyQ * 0.25f) > 0.02f ||
-                Math.abs(innerW - iWQ * 0.25f) > 0.02f ||
-                Math.abs(innerH - iHQ * 0.25f) > 0.02f ||
-                Math.abs(innerRx - iRxQ * 0.25f) > 0.02f ||
-                Math.abs(innerRy - iRyQ * 0.25f) > 0.02f
+                innerDx != iDxQ * 0.25f ||
+                innerDy != iDyQ * 0.25f ||
+                innerW != iWQ * 0.25f ||
+                innerH != iHQ * 0.25f ||
+                innerRx != iRxQ * 0.25f ||
+                innerRy != iRyQ * 0.25f
             ) return false
         }
 
@@ -301,61 +312,4 @@ internal class RRectAtlas {
         private const val TABLE_MASK = TABLE_CAP - 1
         internal const val MAX_ENTRIES = 256
     }
-}
-
-/**
- * Draw a uniform-radii border ring. When all four sides share one positive width
- * and the outer circular radius is at least the stroke width, stroking the midline
- * round rect is geometrically identical to `drawDoubleRoundRect`.
- */
-internal fun drawUniformRing(
-    canvas: Canvas,
-    current: Matrix,
-    vals: FloatArray,
-    rect: RectF,
-    rx: Float,
-    ry: Float,
-    inner: RectF,
-    irx: Float,
-    iry: Float,
-    color: Int,
-    strip: RectF,
-    ringStroke: Paint,
-    fill: Paint,
-) {
-    current.getValues(vals)
-    val scale = Math.max(
-        Math.hypot(vals[0].toDouble(), vals[3].toDouble()),
-        Math.hypot(vals[1].toDouble(), vals[4].toDouble()),
-    ).coerceAtLeast(1.0)
-    val bw = inner.left - rect.left
-    if (bw > 0f &&
-        Math.abs(rx.toDouble() - ry.toDouble()) * scale <= 0.01 &&
-        Math.abs((rect.right - inner.right).toDouble() - bw.toDouble()) * scale <= 0.01 &&
-        Math.abs((inner.top - rect.top).toDouble() - bw.toDouble()) * scale <= 0.01 &&
-        Math.abs((rect.bottom - inner.bottom).toDouble() - bw.toDouble()) * scale <= 0.01 &&
-        rx >= bw &&
-        Math.abs(irx.toDouble() - (rx - bw).toDouble()) * scale <= 0.01 &&
-        Math.abs(iry.toDouble() - (ry - bw).toDouble()) * scale <= 0.01
-    ) {
-        val half = bw * 0.5f
-        strip.set(rect.left + half, rect.top + half, rect.right - half, rect.bottom - half)
-        ringStroke.color = color
-        ringStroke.strokeWidth = bw
-        canvas.drawRoundRect(strip, rx - half, ry - half, ringStroke)
-    } else {
-        canvas.drawDoubleRoundRect(rect, rx, ry, inner, irx, iry, fill)
-    }
-}
-
-/** A layer's one path as [Player] read it (at word [at] of the layer's ops), so a dash phase recorded again each frame
- * neither reads nor measures it again. */
-internal class PathMemo {
-    val path = android.graphics.Path()
-    val measure = android.graphics.PathMeasure()
-    var at = -1
-    var end = 0
-    var moves = 0
-    var closes = false
-    var length = -1f
 }

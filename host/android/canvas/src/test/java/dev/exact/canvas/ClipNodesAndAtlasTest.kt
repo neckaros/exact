@@ -165,10 +165,11 @@ class ClipNodesAndAtlasTest {
         val identity = Matrix()
 
         // Fractional bounds fall back to clipPath to preserve subpixel edges.
-        assertFalse(clipNodes.tryPush(outerCanvas, identity, RectF(10.5f, 10.5f, 50.5f, 50.5f), 8f, 8f, 0f, 0f, 1, null))
+        assertFalse(clipNodes.tryPush(outerCanvas, identity, RectF(10.5f, 10.5f, 50.5f, 50.5f), 8f, 8f, 1, null))
+        assertFalse(clipNodes.tryPush(outerCanvas, identity, RectF(10.01f, 10f, 50f, 50f), 8f, 8f, 1, null))
         val nonUniform = Matrix().apply { setScale(2f, 3f) }
-        assertFalse(clipNodes.tryPush(outerCanvas, nonUniform, RectF(0f, 0f, 20f, 20f), 4f, 4f, 0f, 0f, 1, null))
-        // At large uniform scale, elliptical radii that look tiny in local units must be compared in device pixels.
+        assertFalse(clipNodes.tryPush(outerCanvas, nonUniform, RectF(0f, 0f, 20f, 20f), 4f, 4f, 1, null))
+        // Elliptical radii (rx != ry) fall back to clipPath.
         val hugeScale = Matrix().apply { setScale(65536f, 65536f) }
         assertFalse(
             clipNodes.tryPush(
@@ -177,16 +178,14 @@ class ClipNodesAndAtlasTest {
                 RectF(0f, 0f, 64f / 65536f, 64f / 65536f),
                 32f / 65536f,
                 8f / 65536f,
-                0f,
-                0f,
                 1,
                 null,
             ),
         )
         val rotated = Matrix().apply { setRotate(15f) }
-        assertFalse(clipNodes.tryPush(outerCanvas, rotated, RectF(0f, 0f, 20f, 20f), 4f, 4f, 0f, 0f, 1, null))
+        assertFalse(clipNodes.tryPush(outerCanvas, rotated, RectF(0f, 0f, 20f, 20f), 4f, 4f, 1, null))
         val swCanvas = Canvas(Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888))
-        assertFalse(clipNodes.tryPush(swCanvas, identity, RectF(0f, 0f, 20f, 20f), 4f, 4f, 0f, 0f, 1, null))
+        assertFalse(clipNodes.tryPush(swCanvas, identity, RectF(0f, 0f, 20f, 20f), 4f, 4f, 1, null))
         root.endRecording()
     }
 
@@ -232,27 +231,35 @@ class ClipNodesAndAtlasTest {
         directCanvas.drawRoundRect(RectF(4f, 4f, 28f, 28f), 12f, 12f, refPaint)
         assertBitmapsEqual(directRef, bmp, 20, "software atlas fused pair vs direct draw")
 
-        // Tiny (<8px), oversized (>96px), rotated, and thin-inner fall back.
+        // Tiny (<8px), oversized (>96px), rotated, fractional placement, and non-exact inner fall back.
         assertEquals(0, atlas.tryDrawOp(canvas, single, 0, single.capacity(), Color.RED, RectF(0f, 0f, 4f, 4f), radii, current, values, 0f, 0f, identity, false, true))
         assertEquals(0, atlas.tryDrawOp(canvas, single, 0, single.capacity(), Color.RED, RectF(0f, 0f, 120f, 120f), radii, current, values, 0f, 0f, identity, false, true))
         val rotValues = floatArrayOf(0.866f, -0.5f, 0f, 0.5f, 0.866f, 0f, 0f, 0f, 1f)
         assertEquals(0, atlas.tryDrawOp(canvas, single, 0, single.capacity(), Color.RED, rect, radii, current, rotValues, 0f, 0f, identity, false, true))
+        val fracValues = floatArrayOf(1f, 0f, 10.015f, 0f, 1f, 12f, 0f, 0f, 1f)
+        assertEquals(0, atlas.tryDrawOp(canvas, single, 0, single.capacity(), Color.RED, rect, radii, current, fracValues, 0f, 0f, identity, false, true))
         assertFalse(atlas.draw(canvas, 0f, 0f, 16f, 16f, 4f, 4f, Color.WHITE, true, 4f, 4f, 0.05f, 8f, 0f, 0f, Color.BLUE))
-        // Under an in-canvas clip (allowFuse = false), only the outer op (14 words) is consumed.
+        assertFalse(atlas.draw(canvas, 0f, 0f, 16f, 16f, 4f, 4f, Color.WHITE, true, 4f, 4f, 1.015f, 8f, 0f, 0f, Color.BLUE))
+        // Under an in-canvas or outer clip (allowFuse = false), only the outer op (14 words) is consumed.
         assertEquals(
             14,
             atlas.tryDrawOp(canvas, pair, 0, pair.capacity(), Color.WHITE, rect, radii, current, values, 0f, 0f, identity, false, true, allowFuse = false),
         )
 
         // Filling past MAX_ENTRIES falls back (returns false) instead of reallocating and thrashing.
+        val capAtlas = RRectAtlas()
+        var accepted = 0
         var rejected = 0
         for (k in 0 until RRectAtlas.MAX_ENTRIES + 20) {
             val col = Color.argb(255, k and 0xff, (k shr 8) and 0xff, 128)
-            if (!atlas.draw(canvas, 0f, 0f, 12f, 12f, 4f, 4f, col, false, 0f, 0f, 0f, 0f, 0f, 0f, 0)) {
+            if (capAtlas.draw(canvas, 0f, 0f, 12f, 12f, 4f, 4f, col, false, 0f, 0f, 0f, 0f, 0f, 0f, 0)) {
+                accepted++
+            } else {
                 rejected++
             }
         }
-        assertTrue("entries beyond atlas capacity must fall back cleanly", rejected >= 20)
+        assertEquals("atlas must accept exactly MAX_ENTRIES distinct shapes", RRectAtlas.MAX_ENTRIES, accepted)
+        assertEquals("entries beyond atlas capacity must fall back cleanly", 20, rejected)
     }
 
     private fun assertBitmapsEqual(
@@ -334,26 +341,21 @@ class ClipNodesAndAtlasTest {
         assertEquals("ringStroke interior must stay transparent", Color.TRANSPARENT, bmpAtlas.getPixel(76, 36))
         assertEquals("fractional 8x8 circle must keep full center alpha", 255, Color.alpha(bmpAtlas.getPixel(10, 9)))
 
-        // Device-pixel ring guard: at scale 2^20, a 0.25-device-px top/side width difference
-        // must fall back to drawDoubleRoundRect instead of stroking a uniform midline.
-        val hugeScale = 1_048_576f
-        val s = 1f / hugeScale
-        val ringMat = Matrix().apply { setScale(hugeScale, hugeScale) }
-        val outer = RectF(0f, 0f, 32f * s, 32f * s)
-        val inner = RectF(4f * s, 4.25f * s, 28f * s, 28f * s)
-        val gotBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
-        val refBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
-        val gotC = Canvas(gotBmp).apply { setMatrix(ringMat) }
-        val refC = Canvas(refBmp).apply { setMatrix(ringMat) }
-        val fillP = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            style = android.graphics.Paint.Style.FILL; color = Color.RED
-        }
-        val strokeP = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            style = android.graphics.Paint.Style.STROKE
-        }
-        drawUniformRing(gotC, ringMat, FloatArray(9), outer, 10f * s, 10f * s, inner, 6f * s, 6f * s, Color.RED, RectF(), strokeP, fillP)
-        refC.drawDoubleRoundRect(outer, 10f * s, 10f * s, inner, 6f * s, 6f * s, fillP)
-        assertBitmapsEqual(refBmp, gotBmp, 0, "high-scale non-uniform ring fallback")
+        // Large translation after ClipNodes opens: without shiftX rebasing, tx = -2^24 inside a clip
+        // at x = 1 keeps exact placement for a rect at x = 2^24 + 4 (no float -2^24 - 1 rounding).
+        val bigTx = 16_777_216f
+        val bigOps = matrixOp() +
+            clipRRectOp(1f, 0f, 30f, 30f, 4f) +
+            matrixOp(tx = -bigTx, ty = 0f) +
+            rectOp(Color.RED, bigTx + 4f, 4f, 10f, 10f) +
+            intArrayOf(6)
+        val bigPage = RenderNode("big-tx").apply { setPosition(0, 0, 40, 40) }
+        val bigPlayer = Player(emptyMap()).apply { width = 40; height = 40 }
+        bigPlayer.replay(bigPage.beginRecording(40, 40), IntBuffer.wrap(bigOps), 0, bigOps.size)
+        bigPage.endRecording()
+        val bigBmp = renderNode(bigPage, 40, 40)
+        assertEquals("x=3 must stay transparent (exact start at x=4)", Color.TRANSPARENT, bigBmp.getPixel(3, 8))
+        assertEquals("x=4 must be red without -2^24 - 1 shift rounding", Color.RED, bigBmp.getPixel(4, 8))
     }
 
     @Test
@@ -382,17 +384,20 @@ class ClipNodesAndAtlasTest {
             intArrayOf(53, 8, f(10f), f(10f), f(40f), f(40f), 1, 0, f(4f), f(4f)) +
             intArrayOf(8, 1, f(10f), f(10f), f(20f), f(20f))
         val failPage = RenderNode("fail").apply { setPosition(0, 0, 100, 100) }
+        val failCanvas = failPage.beginRecording(100, 100)
+        val initialSaveCount = failCanvas.saveCount
         try {
-            player.replay(failPage.beginRecording(100, 100), IntBuffer.wrap(throwOps), 0, throwOps.size)
+            player.replay(failCanvas, IntBuffer.wrap(throwOps), 0, throwOps.size)
             fail("expected exception from image callback")
         } catch (_: IllegalStateException) {
             // expected
         } finally {
+            assertEquals("replay finally must restore canvas saveCount after throw", initialSaveCount, failCanvas.saveCount)
             failPage.endRecording()
         }
         throwOnImage = false
 
-        // A subsequent replay on the same Player must succeed with clean state.
+        // A subsequent replay on the same Player must succeed with clean state (no stale filter entry).
         val page2 = RenderNode("after").apply { setPosition(0, 0, 100, 100) }
         val normalOps = matrixOp() + rectOp(Color.BLUE, 0f, 0f, 40f, 40f)
         player.replay(page2.beginRecording(100, 100), IntBuffer.wrap(normalOps), 0, normalOps.size)
@@ -403,13 +408,13 @@ class ClipNodesAndAtlasTest {
         val clipNodes = ClipNodes()
         val root = RenderNode("root").apply { setPosition(0, 0, 100, 100) }
         val outer = root.beginRecording(100, 100)
-        assertTrue(clipNodes.tryPush(outer, Matrix(), RectF(10f, 10f, 50f, 50f), 8f, 8f, 0f, 0f, 1, null))
+        assertTrue(clipNodes.tryPush(outer, Matrix(), RectF(10f, 10f, 50f, 50f), 8f, 8f, 1, null))
         assertNotNull(clipNodes.activeCanvas)
         assertNotNull(clipNodes.activeNode)
         clipNodes.pop(Matrix())
         assertNull(clipNodes.activeCanvas)
         assertNull(clipNodes.activeNode)
-        assertTrue(clipNodes.tryPush(outer, Matrix(), RectF(10f, 10f, 50f, 50f), 8f, 8f, 0f, 0f, 1, null))
+        assertTrue(clipNodes.tryPush(outer, Matrix(), RectF(10f, 10f, 50f, 50f), 8f, 8f, 1, null))
         clipNodes.abortTo(0)
         assertNull(clipNodes.activeCanvas)
         assertNull(clipNodes.activeNode)

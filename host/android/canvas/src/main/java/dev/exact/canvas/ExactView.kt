@@ -132,7 +132,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         rect.offset(groupOffsetX(id), groupOffsetY(id))
     }
     /** Each picture's slot; its own Player records one again while [main] may be mid-replay. */
-    private val slots = Slots(Player(fonts).also { p -> p.image = { images[it] }; p.animated = { animated[it] } },
+    private val slots = Slots(Player(fonts).also { p -> p.image = { images[it] }; p.animated = { animated[it] }; p.allowAtlas = false },
         { images.containsKey(it) }).also { it.changed = { heldCopy = null } }
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val completions = android.os.Handler(Looper.getMainLooper())
