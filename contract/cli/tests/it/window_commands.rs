@@ -53,6 +53,28 @@ fn a_held_quit_s_window_commands() {
     }
 }
 
+/// A viewer's F key: a bare `requestFullscreen()` is the window's own full
+/// screen (#3223), `exitFullscreen()` leaves it; neither names an element.
+#[test]
+fn a_viewer_puts_its_window_in_full_screen_and_takes_it_out() {
+    let src = "component App\n  state full = false\n  action toggle\n    full = not full\n    if full\n      requestFullscreen()\n    else\n      exitFullscreen()\n  view\n    button press=toggle\n      text \"Full Screen\"\n";
+    let mut r = boot(src);
+    r.act("toggle", vec![]).unwrap();
+    r.act("toggle", vec![]).unwrap();
+    let named: Vec<(String, Vec<Value>)> = r
+        .take_commands()
+        .into_iter()
+        .map(|c| (c.name, c.args))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("requestFullscreen".to_owned(), vec![]),
+            ("exitFullscreen".to_owned(), vec![]),
+        ]
+    );
+}
+
 #[test]
 fn a_window_takes_one_rectangle_and_an_optional_animation() {
     let src = r#"component App

@@ -126,11 +126,13 @@ pub const HOST_COMMANDS: &[&str] = &[
     "load",
     // `requestFullscreen("id")`: the `video` with that HTML id takes the
     // screen, as HTML's Element.requestFullscreen(); `fullscreenchange` says
-    // when it did and when it left.
+    // when it did and when it left. With no id, the window takes the screen,
+    // as the web's `document.documentElement.requestFullscreen()` (Windows,
+    // #3223).
     "requestFullscreen",
     // @ref LLP 1069.010 — `exitFullscreen()`: the document leaves full
-    // screen, as the web's `document.exitFullscreen()`; on the Mac the
-    // session's window leaves its full-screen space.
+    // screen, as the web's `document.exitFullscreen()`; on the Mac and
+    // Windows the session's window leaves its full screen.
     "exitFullscreen",
     // `requestPictureInPicture("id")`: the `image` with that HTML id floats
     // in the platform's picture-in-picture window, which shows each picture

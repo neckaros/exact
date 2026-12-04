@@ -338,6 +338,11 @@ pub struct Presenter<D: DataSource> {
     window_closer: Option<Box<dyn Fn()>>,
     window_focuser: Option<Box<dyn Fn()>>,
     window_hider: Option<Box<dyn Fn()>>,
+    /// Puts the carrier's window in full screen (true) or out of it (#3223).
+    window_full_screen: Option<Box<dyn Fn(bool)>>,
+    /// Whether the app last put its window in full screen: the agent's
+    /// `state.windows[0].fullScreen`.
+    full_screen: bool,
     /// The desktop portal's answers to document pickers (`portal.rs`).
     pub(crate) portal: crate::portal::Inbox,
     /// The modifier keys held, each side a bit (Shift, Control, Alt, Meta,
@@ -716,6 +721,8 @@ impl<D: DataSource> Presenter<D> {
             window_closer: None,
             window_focuser: None,
             window_hider: None,
+            window_full_screen: None,
+            full_screen: false,
             portal: Default::default(),
             held: 0,
             shortcut_keys: Default::default(),

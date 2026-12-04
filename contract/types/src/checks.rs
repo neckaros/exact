@@ -786,7 +786,7 @@ pub(super) fn check_command(
     if name == "exitFullscreen" && !args.is_empty() {
         return err(
             "type-exit-fullscreen",
-            "`exitFullscreen()` takes no arguments: the document (on the Mac, the window) leaves full screen",
+            "`exitFullscreen()` takes no arguments: the document (on the Mac and Windows, the window) leaves full screen",
             span,
         );
     }

@@ -1107,6 +1107,10 @@ pub fn run_headless<D: DataSource + Default>(
     }
     let boot_ms = started.elapsed().as_secs_f64() * 1000.0;
     if config.agent {
+        // The Windows window's full screen (#3223), with no window here: the
+        // drive reads what the app asked as `state.windows[0].fullScreen`.
+        #[cfg(windows)]
+        p.set_window_full_screen(|_| {});
         return crate::agent::serve(&mut p, boot_ms, error.as_deref());
     }
     let t_paint = Instant::now();

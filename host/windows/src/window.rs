@@ -1132,6 +1132,7 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<crate::accessibility:
             }
             crate::accessibility::Event::Focus => self.bring_forward(),
             crate::accessibility::Event::Hide => self.hide_by_app(),
+            crate::accessibility::Event::FullScreen(on) => self.full_screen(on),
             _ => {}
         }
         if let crate::accessibility::Event::Timer(fired) = event {

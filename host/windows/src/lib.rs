@@ -345,11 +345,17 @@ mod tests {
     focus("name")
   action away
     hideWindow()
+  action full
+    requestFullscreen()
+  action framed
+    exitFullscreen()
   view
     column
       button "Show" press=show testId="window"
       button "Field" press=field testId="field"
       button "Hide" press=away testId="hide"
+      button "Full" press=full testId="full"
+      button "Framed" press=framed testId="framed"
       input id="name"
 "#,
             )
@@ -388,10 +394,25 @@ mod tests {
             p.set_window_hider(move || count.set(count.get() + 1));
             tap(&mut p, "hide");
             assert_eq!((shown.get(), hidden.get()), (1, 1));
+            // `requestFullscreen()` with no id and `exitFullscreen()` put the
+            // window in full screen and out of it (#3223), which the agent
+            // reads as `state.windows[0].fullScreen`.
+            assert_eq!(p.window_full_screen(), None);
+            let asked = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let into = asked.clone();
+            p.set_window_full_screen(move |on| into.borrow_mut().push(on));
+            assert_eq!(p.window_full_screen(), Some(false));
+            tap(&mut p, "full");
+            assert_eq!(p.window_full_screen(), Some(true));
+            tap(&mut p, "framed");
+            assert_eq!(*asked.borrow(), [true, false]);
+            assert_eq!(p.window_full_screen(), Some(false));
             let mut p = boot();
             tap(&mut p, "window");
+            tap(&mut p, "full");
             let said = exact_runner::agent::logs(p.host().runner(), 0);
             assert!(said.contains("focus window: unsupported"), "{said}");
+            assert!(said.contains("requestFullscreen refused"), "{said}");
         });
     }
 

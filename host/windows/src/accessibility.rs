@@ -19,6 +19,8 @@ pub(super) enum Event {
     Focus,
     /// The app's `hideWindow()`.
     Hide,
+    /// The app's `requestFullscreen()` (true) or `exitFullscreen()` (#3223).
+    FullScreen(bool),
     /// The session's end (`window::session_end`): the loop ends, whether or
     /// not it ended the App, which a nested loop may hold.
     Exit,

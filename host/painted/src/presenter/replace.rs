@@ -144,6 +144,8 @@ impl<D: DataSource> Presenter<D> {
             file_viewer: _,
             window_focuser: _,
             window_hider: _,
+            window_full_screen: _,
+            full_screen: _,
             window_closer: _,
             portal: _,
             held: _,

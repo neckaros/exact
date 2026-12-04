@@ -40,6 +40,27 @@ impl<D: DataSource> Presenter<D> {
         self.window_hider = Some(Box::new(hide));
     }
 
+    /// Put the carrier's window in full screen (true) or take it out, for a
+    /// bare `requestFullscreen()` and `exitFullscreen()` (#3223), the web's
+    /// `document.documentElement.requestFullscreen()` and
+    /// `document.exitFullscreen()`.
+    pub fn set_window_full_screen(&mut self, full: impl Fn(bool) + 'static) {
+        self.window_full_screen = Some(Box::new(full));
+    }
+
+    /// Whether the app last put its window in full screen, where the
+    /// carrier has one ([`Presenter::set_window_full_screen`]).
+    pub fn window_full_screen(&self) -> Option<bool> {
+        self.window_full_screen.as_ref().map(|_| self.full_screen)
+    }
+
+    fn full_screen_command(&mut self, on: bool) {
+        if let Some(full) = &self.window_full_screen {
+            self.full_screen = on;
+            full(on);
+        }
+    }
+
     /// Run the last commits' commands (LLP 1005 §3): delivery belongs to the
     /// store (LLP 1030 D7); `setScheme` chooses this painter's `light-dark()`
     /// appearance (LLP 1034 D2); anything else is named.
@@ -283,6 +304,14 @@ impl<D: DataSource> Presenter<D> {
                 .log("close refused: dialogs unsupported on the headless/DRM host"),
             "close" if self.window_closer.is_some() => self.window_closer.as_ref().unwrap()(),
             "hideWindow" if self.window_hider.is_some() => self.window_hider.as_ref().unwrap()(),
+            // The window's own full screen, with no element (#3223).
+            "requestFullscreen" if c.args.is_empty() && self.window_full_screen.is_some() => {
+                self.full_screen_command(true)
+            }
+            "exitFullscreen" if self.window_full_screen.is_some() => self.full_screen_command(false),
+            "requestFullscreen" if c.args.is_empty() => self.host.log(
+                "requestFullscreen refused: the window's full screen is on the Windows host only",
+            ),
             // The shell's clipboard, and its browser, mail app and dialer.
             "copyText" if self.clipboard.is_some() || self.has_shell() => self.copy_text(&c.args),
             "openURL" if self.has_shell() || self.url_opener.is_some() => self.open_url(&c.args),
@@ -330,12 +359,13 @@ impl<D: DataSource> Presenter<D> {
                     floats.push((id.to_owned(), reason, c.lineage));
                 }
             }
-            // A window that fades or leaves full screen is the Mac's so far (LLP 1069.010).
+            // A window that fades is the Mac's so far, and one that leaves full
+            // screen the Mac's and Windows' (LLP 1069.010, #3223).
             "panel" => self.host.log("panel unsupported: route panels are available on macOS only"),
             name @ ("setBounds" | "setAspectRatio" | "setWindowAlwaysOnTop" | "setWindowIgnoreMouseEvents") => self.host.log(format!("{name} refused: supported on macOS only")),
             name @ ("exitFullscreen" | "setWindowOpacity") => self
                 .host
-                .log(format!("{name} refused: the window's full screen and opacity are on the Mac host only")),
+                .log(format!("{name} refused: the window's full screen is on the Mac and Windows hosts only, and its opacity on the Mac host only")),
             // A window put away with the app still running is a desktop host's
             // (`set_window_hider`, LLP 1133.025 D4).
             "hideWindow" => self.host.log(

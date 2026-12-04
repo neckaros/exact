@@ -146,8 +146,9 @@ fn deliver_document<D: DataSource>(p: &mut Presenter<D>, path: String) {
     }
 }
 
-/// The app's bare `focus()` and `hideWindow()`, carried to the loop's next
-/// turn, since the presenter asks them from inside its own.
+/// The app's bare `focus()`, `hideWindow()`, `requestFullscreen()` and
+/// `exitFullscreen()`, carried to the loop's next turn, since the presenter
+/// asks them from inside its own.
 pub(super) fn window_commands<D: DataSource>(
     p: &mut Presenter<D>,
     proxy: &EventLoopProxy<crate::accessibility::Event>,
@@ -156,6 +157,10 @@ pub(super) fn window_commands<D: DataSource>(
     p.set_window_focuser(move || drop(focus.send_event(crate::accessibility::Event::Focus)));
     let hide = proxy.clone();
     p.set_window_hider(move || drop(hide.send_event(crate::accessibility::Event::Hide)));
+    let full = proxy.clone();
+    p.set_window_full_screen(move |on| {
+        drop(full.send_event(crate::accessibility::Event::FullScreen(on)))
+    });
 }
 
 impl<D: DataSource + Default + 'static> App<D> {
@@ -287,6 +292,21 @@ impl<D: DataSource + Default + 'static> App<D> {
         if let Some(p) = &mut self.presenter {
             p.suspend_window_painter(self.painter);
         }
+    }
+
+    /// The app's `requestFullscreen()` or `exitFullscreen()` (#3223): the
+    /// window covers its monitor, borderless, as a browser's full screen
+    /// does (winit's `Fullscreen::Borderless`, no change of display mode),
+    /// or comes back to its frame and place. Nothing happens when it already
+    /// is as asked.
+    pub(super) fn full_screen(&mut self, on: bool) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        if window.fullscreen().is_some() == on {
+            return;
+        }
+        window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
     }
 
     /// The app's bare `focus()`, or a later launch: the window shown if it

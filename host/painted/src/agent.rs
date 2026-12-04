@@ -267,6 +267,10 @@ fn answer_line<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
                 };
                 s.push_str(&format!(",\"bars\":{bars}"));
                 s.push_str(&format!(",\"split\":{}", p.split_json()));
+                // The window's full screen, where the carrier puts it there (#3223).
+                if let Some(full) = p.window_full_screen() {
+                    s.push_str(&format!(",\"windows\":[{{\"fullScreen\":{full}}}]"));
+                }
                 s.push_str(
                     ",\"keyboard\":{\"unavailable\":true},\"navigation\":{\"unavailable\":true}}",
                 );
