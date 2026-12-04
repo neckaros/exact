@@ -438,9 +438,9 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
         refused.chain(waited).collect()
     };
 
-    // Headers unread: the frame waits for the first 16 pictures whose headers may say
-    // they are eligible, the SVG and the GIF among them. The picture sized by its
-    // header is not one of them and takes none of their 16 header places.
+    // Headers unread: the frame waits for the first 16 pictures whose headers may yet
+    // show them eligible, the SVG and the GIF among them, and none lands. The picture
+    // sized by its header is not waited for and takes none of their 16 header places.
     let waited: Vec<ViewId> = [2, 3].into_iter().chain(10..24).collect();
     assert_eq!(
         reveal(&mut images),

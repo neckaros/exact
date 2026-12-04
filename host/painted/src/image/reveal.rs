@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// Only a picture the frame waits for takes a reveal place in the header queue, so the
-// queue refuses none of them.
+// Only a picture the frame waits for takes one of the header queue's reveal places, so
+// a frame's pictures never run out of them.
 const _: () = assert!(REVEAL_MAX_PICTURES <= REVEAL_PENDING_JOBS);
 
 /// Discrete person inputs eligible to start or take over a D6 reveal wait.
