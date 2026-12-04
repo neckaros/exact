@@ -431,9 +431,18 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
         pictures: pic_walk,
         walk_us: 12.0,
     };
-    let reveal = |images: &mut Images| {
+    let natural = crate::paint::reveal_walk::RevealWalk {
+        pictures: walk
+            .pictures
+            .iter()
+            .copied()
+            .filter(|pic| pic.id == 5)
+            .collect(),
+        walk_us: 12.0,
+    };
+    let reveal = |images: &mut Images, walk: &crate::paint::reveal_walk::RevealWalk| {
         images.begin_reveal(RevealCause::Key);
-        let _ = images.prepare_reveal_before_paint(&k, &walk, 1.0, false, false, false);
+        let _ = images.prepare_reveal_before_paint(&k, walk, 1.0, false, false, false);
         std::mem::take(&mut images.reveal.misses)
     };
     let missed = |refused: &[(ViewId, &str)], waited: &[ViewId]| -> Vec<(ViewId, String)> {
@@ -444,19 +453,19 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
 
     // Headers unread: the frame waits for the first 16 pictures whose headers may yet
     // show them eligible, the SVG and the GIF among them, and none lands. The picture
-    // sized by its header is not waited for and takes none of their 16 header places.
+    // sized by its header comes after them all, so it costs none of them a header place.
     let waited: Vec<ViewId> = [2, 3].into_iter().chain(10..24).collect();
     let unread = missed(
         &[
             (4, "download in flight"),
-            (5, "depends on natural size"),
             (24, "over 16 pictures"),
             (25, "over 16 pictures"),
             (26, "over 16 pictures"),
+            (5, "over 16 pictures"),
         ],
         &waited,
     );
-    assert_eq!(reveal(&mut images), unread);
+    assert_eq!(reveal(&mut images, &walk), unread);
 
     // That wait ran to the end of the frame's allowance, 4 ms from its start, and spent
     // it: a second reveal before the frame is submitted waits for nothing. Nor does one
@@ -468,19 +477,34 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
         .iter()
         .map(|pic| (pic.id, "allowance spent".to_owned()))
         .collect();
-    assert_eq!(reveal(&mut images), spent);
+    assert_eq!(reveal(&mut images, &walk), spent);
     images.frame_submitted();
     images.set_frame_deadline(Some(allowance_end));
-    assert_eq!(reveal(&mut images), spent);
+    assert_eq!(reveal(&mut images, &walk), spent);
 
-    // Headers read: they say which pictures are never waited for.
+    // Within the cap, the picture sized by its header has its header asked for, and is
+    // not waited for.
+    images.frame_submitted();
+    let sized_by_header = missed(&[(5, "depends on natural size")], &[]);
+    assert_eq!(reveal(&mut images, &natural), sized_by_header);
+
+    // Headers read: they say which pictures are never waited for, and the picture sized
+    // by its header is now waited for in its place in the walk.
     while backend.prepare() {}
     images.frame_submitted();
-    let misses = reveal(&mut images);
+    let waited: Vec<ViewId> = [5].into_iter().chain(10..25).collect();
     assert_eq!(
-        misses[..2],
-        missed(&[(2, "svg"), (3, "animated")], &[]),
-        "{misses:?}"
+        reveal(&mut images, &walk),
+        missed(
+            &[
+                (2, "svg"),
+                (3, "animated"),
+                (4, "download in flight"),
+                (25, "over 16 pictures"),
+                (26, "over 16 pictures"),
+            ],
+            &waited,
+        )
     );
 
     // 2. While ordinary header admission is full, a reveal has its header places, and
@@ -512,15 +536,17 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
     let ejected: Vec<_> = first.iter().map(|source| source.id).collect();
     assert_eq!(backend.detach_all_reveals(), ejected);
     // A frame's reveal waits for the same pictures as with room in the ordinary queue.
-    // The picture sized by its header is refused a place there, so its header stays
-    // unread.
     let png = encoded_png(16, 16);
     let mut images = Images::make(assets_from(move |_| png.clone()), backend.clone());
     images.reveal.clock = Some(start);
     images.frame_submitted();
-    assert_eq!(reveal(&mut images), unread);
+    assert_eq!(reveal(&mut images, &walk), unread);
+    // It gave its places up as it ended. With every place taken again, the picture
+    // sized by its header is refused one, and its header stays unread.
     let second: Vec<_> = (0..REVEAL_PENDING_JOBS)
         .map(|i| ask(format!("second-{i}.png"), true).unwrap())
         .collect();
+    images.frame_submitted();
+    assert_eq!(reveal(&mut images, &natural), sized_by_header);
     drop((ordinary, first, second));
 }

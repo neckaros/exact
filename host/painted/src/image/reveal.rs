@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// Only a picture a frame waits for takes one of the header queue's reveal places. When
-// no read an earlier frame left running still holds one, there is a place for each.
+// A frame asks for the headers of the pictures it may wait for before any other. When no
+// read an earlier frame left running still holds one of the header queue's reveal
+// places, there is a place for each.
 const _: () = assert!(REVEAL_MAX_PICTURES <= REVEAL_PENDING_JOBS);
 
 /// Discrete person inputs eligible to start or take over a D6 reveal wait.
@@ -264,7 +265,7 @@ impl Images {
         }
 
         // Collect on-screen `decoding="sync"` pictures missing pixels for their current source.
-        let sync_pics: Vec<VisiblePicture> = walk
+        let mut sync_pics: Vec<VisiblePicture> = walk
             .pictures
             .iter()
             .copied()
@@ -290,6 +291,10 @@ impl Images {
         }
 
         // 5. Filter, enforce 16-picture & 2-MP output caps, and register reveal interests.
+        //    A picture sized by a header still unread is not waited for (LLP 1145 D6,
+        //    "Which pictures"). It comes after the pictures the frame may wait for, so
+        //    its header read takes a reveal place only when they leave one.
+        sync_pics.sort_by_cached_key(|pic| self.sized_by_unread_header(pic));
         self.backend.set_reveal_wait_active(true);
         let outcomes: Arc<Mutex<Vec<WantOutcome>>> = Arc::new(Mutex::new(Vec::new()));
         let frame_output_pixels = Arc::new(AtomicU64::new(self.reveal.frame_output_pixels));
@@ -337,14 +342,8 @@ impl Images {
 
             let view_scale = view.scale;
             let ord = order::pack(Priority::Visible, pic.rank);
-            // A picture whose box depends on its natural size is waited for only once its
-            // header is read (LLP 1145 D6, "Which pictures"). Until then its header read
-            // is ordinary work, with no reveal place and no reveal priority.
-            let reveal_header = !pic.depends_on_natural_size;
             let source_owner = if let Some(existing) = view.source_id.clone() {
-                if reveal_header {
-                    let _ = self.backend.promote_reveal(&existing, None);
-                }
+                let _ = self.backend.promote_reveal(&existing, None);
                 existing
             } else {
                 match self.backend.source_ranked_with_reveal(
@@ -353,7 +352,7 @@ impl Images {
                     &self.assets,
                     false,
                     ord,
-                    reveal_header,
+                    true,
                 ) {
                     Ok(owner) => {
                         if let Some(v) = self.views.get_mut(&pic.id) {
@@ -363,11 +362,11 @@ impl Images {
                         owner
                     }
                     Err(Refusal::QueueFull) => {
-                        // Refused an ordinary place, a picture sized by its header
-                        // keeps that header unread.
-                        let why = match reveal_header {
-                            true => "header queue full",
-                            false => "depends on natural size",
+                        // A refused header stays unread, and a picture sized by it is
+                        // not one the frame would wait for.
+                        let why = match pic.depends_on_natural_size {
+                            true => "depends on natural size",
+                            false => "header queue full",
                         };
                         self.reveal.record_miss(pic.id, why, &mut journal);
                         continue;
@@ -634,6 +633,18 @@ impl Images {
                 .collect();
         }
         (self.natural(reports), journal)
+    }
+
+    /// Whether `pic`'s box depends on a natural size that its view has no read header for.
+    fn sized_by_unread_header(&self, pic: &VisiblePicture) -> bool {
+        let header_read = self
+            .views
+            .get(&pic.id)
+            .and_then(|view| view.source_id.as_ref())
+            .is_some_and(|source| {
+                matches!(self.backend.prepared(source.id), Some(Prepared::Ready(_)))
+            });
+        pic.depends_on_natural_size && !header_read
     }
 
     fn has_current_pixels(&self, id: ViewId) -> bool {
