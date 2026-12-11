@@ -417,7 +417,7 @@ export function createVirtualGen(root, here, gen, useCache = true) {
     },
     plugin() {
       const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const loadIdRe = new RegExp(`^(?:${[...new Set([gen, realGen])].map(esc).join('|')})[\\\\/][^\\\\/]+$`);
+      const loadIdRe = new RegExp(`^(?:${[...new Set([gen, realGen])].map(p => esc(p).replace(/\\\\/g, '[\\\\/]')).join('|')})[\\\\/][^\\\\/]+$`);
       return {
         name: 'exact-virtual-gen',
         resolveId(source, importer) {
